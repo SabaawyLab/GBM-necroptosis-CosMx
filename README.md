@@ -4,6 +4,7 @@
 "Tumor Associated Neutrophils Extend NETs To Spatially Drive Necroptosis In Glioblastoma."  
 *Neuro-Oncology* (2026). DOI: [pending]
 
+**Repository**: https://github.com/SabaawyLab/GBM-necroptosis-CosMx  
 **PI**: Hatim E. Sabaawy, MD PhD — University of Colorado Anschutz Medical Campus  
 **Biostatistician**: Yonghua Zhuang, PhD — Cancer Center BBSR, University of Colorado Anschutz
 
@@ -92,5 +93,5 @@ If you use this code, please cite:
 
 ## Contact
 
-- Computational methods: Yonghua Zhuang — zyh961171@gmail.com
+- Computational methods: Yonghua Zhuang — Yonghua.Zhuang@CUAnschutz.edu
 - Scientific questions: Hatim Sabaawy — Hatim.Sabaawy@cuanschutz.edu
