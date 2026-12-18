@@ -1,0 +1,34 @@
+# R
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj
+
+# R Markdown / knitr cache and output
+*_cache/
+*_files/
+*.html
+*.pdf
+
+# Seurat / large data objects
+*.RDS
+*.rds
+*.h5
+*.h5seurat
+*.h5ad
+
+# Data files (not for version control)
+*.csv
+*.xlsx
+*.xls
+*.tsv
+*.parquet
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.log
