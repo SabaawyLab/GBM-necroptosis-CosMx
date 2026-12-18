@@ -2,7 +2,7 @@
 
 **Manuscript**: Vaddi P, Zhuang Y, Liu L, Ingersoll S, Lee S, Gao B, Van Bokhoven A, Harris BT, Pine SR, Sabaawy HE.  
 "Tumor Associated Neutrophils Extend NETs To Spatially Drive Necroptosis In Glioblastoma."  
-*Neuro-Oncology* (2026). DOI: [pending]
+*Neuro-Oncology* (manuscript under revision)
 
 **Repository**: https://github.com/SabaawyLab/GBM-necroptosis-CosMx  
 **PI**: Hatim E. Sabaawy, MD PhD — University of Colorado Anschutz Medical Campus  
@@ -87,7 +87,7 @@ install.packages(c("tidyverse", "patchwork", "ggrepel", "viridis",
 
 If you use this code, please cite:
 
-> Vaddi P, Zhuang Y, Liu L, et al. Tumor Associated Neutrophils Extend NETs To Spatially Drive Necroptosis In Glioblastoma. *Neuro-Oncology* 2026. DOI: [pending]
+> Vaddi P, Zhuang Y, Liu L, et al. Tumor Associated Neutrophils Extend NETs To Spatially Drive Necroptosis In Glioblastoma. *Neuro-Oncology* (manuscript under revision)
 
 ---
 
