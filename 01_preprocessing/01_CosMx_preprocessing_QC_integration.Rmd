@@ -1,0 +1,955 @@
+---
+title: "CosMx Mouse TMA - Data Loading and Preprocessing"
+author: |
+  |
+  | Investigator: Drs. Hatim Sabaawy and Sharon Pine
+  | Biostatistician: Yonghua Zhuang
+  |
+  | Report generated: `r format(Sys.Date(), '%m/%d/%Y')`
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 4
+    number_sections: true
+    code_folding: hide
+    fig_width: 12
+    fig_height: 8
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 12,
+  fig.height = 8,
+  dpi = 300,
+  cache = FALSE
+)
+```
+
+# Analysis Overview
+
+This document details the data loading, quality control, and preprocessing steps for the **Mouse Tissue Microarray (TMA)** CosMx spatial transcriptomics dataset. The analysis integrates:
+
+- CosMx spatial gene expression data
+- FOV (Field of View) to sample mapping
+- Comprehensive sample metadata including organ type, histological diagnosis, and sample characteristics
+
+## Dataset Characteristics
+
+- **Technology**: CosMx Spatial Molecular Imager (SMI)
+- **Sample Type**: Mouse TMA with multiple organs and conditions
+- **Sample Categories**:
+  - Mouse tissues (brain, lung, spleen, pancreas, skin, marrow)
+  - Human xenograft samples (brain PDOX, GBM stem cell PDX)
+  - Control and tumor samples
+
+# Environment Setup
+
+```{r load-libraries}
+# Load required libraries
+library(Seurat)
+library(tidyverse)
+library(readxl)
+library(Matrix)
+library(DT)
+library(pheatmap)
+library(patchwork)
+library(viridis)
+
+# Set options
+options(Seurat.object.assay.version = "v5")
+options(scipen = 999)
+options(future.globals.maxSize = 10 * 1024 * 1024^2)
+
+cat("✓ Libraries loaded successfully\n")
+cat("R version:", R.version.string, "\n")
+cat("Seurat version:", as.character(packageVersion("Seurat")), "\n")
+```
+
+# Data Loading
+
+## Load Seurat Object
+
+```{r load-seurat}
+# Define project root directory
+project_root <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA"
+
+# Load Seurat object
+cat("Loading Mouse TMA Seurat object...\n")
+seurat_path <- file.path(project_root, "Hatim_mouse_TMA_CosMx2_09_10_2025_13_48_10_635/seuratObject_Sabaawy.new.core.09.13.2024.6.RDS")
+
+mouse_tma <- readRDS(seurat_path)
+
+cat("✓ Seurat object loaded\n")
+cat("  Cells:", format(ncol(mouse_tma), big.mark = ","), "\n")
+cat("  Features:", format(nrow(mouse_tma), big.mark = ","), "\n")
+cat("  Assays:", paste(names(mouse_tma@assays), collapse = ", "), "\n")
+
+# Display metadata structure
+cat("\nExisting metadata columns:\n")
+print(colnames(mouse_tma@meta.data))
+```
+
+## Load FOV Mapping
+
+```{r load-fov-mapping}
+# Load FOV to Sample mapping
+cat("Loading FOV to sample mapping...\n")
+fov_mapping <- read_excel(file.path(project_root, "fov_sample_mouseTMA.xlsx"))
+
+# Standardize column names
+colnames(fov_mapping) <- c("fov", "sample")
+fov_mapping$sample <- as.character(fov_mapping$sample)
+
+cat("✓ FOV mapping loaded\n")
+cat("  Total FOV entries:", nrow(fov_mapping), "\n")
+cat("  FOV range:", min(fov_mapping$fov), "-", max(fov_mapping$fov), "\n")
+cat("  Unique samples:", length(unique(fov_mapping$sample)), "\n")
+
+# Display FOV mapping summary
+fov_summary <- fov_mapping %>%
+  group_by(sample) %>%
+  summarise(
+    n_fovs = n(),
+    fov_range = paste(min(fov), "-", max(fov))
+  ) %>%
+  arrange(as.numeric(sample))
+
+datatable(fov_summary,
+          caption = "FOV to Sample Mapping Summary",
+          options = list(pageLength = 10, scrollX = TRUE))
+```
+
+## Load Sample Metadata
+
+```{r load-sample-metadata}
+# Load comprehensive sample metadata
+cat("Loading sample metadata...\n")
+sample_metadata <- read_excel(file.path(project_root, "Mouse_TMA_Map_HE_CosMx_2025.xlsx"),
+                              sheet = "Mice_TMA_List")
+
+# Filter empty rows
+sample_metadata <- sample_metadata %>%
+  filter(!is.na(Sample))
+
+# Clean column names
+colnames(sample_metadata) <- c("sample", "physical_tag", "organ",
+                               "date_of_birth", "histological_diagnosis",
+                               "type", "gfap_staining", "tma",
+                               "fovs_of_interest_50um")
+
+sample_metadata$sample <- as.character(sample_metadata$sample)
+
+cat("✓ Sample metadata loaded\n")
+cat("  Total samples:", nrow(sample_metadata), "\n")
+cat("  Organs represented:", paste(unique(sample_metadata$organ), collapse = ", "), "\n")
+
+# Display complete sample metadata
+datatable(sample_metadata,
+          caption = "Complete Sample Metadata",
+          options = list(pageLength = 15, scrollX = TRUE),
+          filter = 'top')
+```
+
+### Sample Distribution Analysis
+
+```{r sample-distribution, fig.width=14, fig.height=10}
+# Organ distribution
+p1 <- ggplot(sample_metadata, aes(x = organ, fill = type)) +
+  geom_bar() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Sample Distribution by Organ",
+       x = "Organ", y = "Number of Samples", fill = "Type") +
+  scale_fill_brewer(palette = "Set2")
+
+# Type distribution
+p2 <- ggplot(sample_metadata, aes(x = type, fill = type)) +
+  geom_bar() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  labs(title = "Sample Distribution by Type",
+       x = "Type", y = "Number of Samples") +
+  scale_fill_brewer(palette = "Set1")
+
+# Histological diagnosis
+p3 <- sample_metadata %>%
+  count(histological_diagnosis) %>%
+  arrange(desc(n)) %>%
+  head(15) %>%
+  ggplot(aes(x = reorder(histological_diagnosis, n), y = n, fill = n)) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Top 15 Histological Diagnoses",
+       x = "Diagnosis", y = "Number of Samples") +
+  scale_fill_viridis_c() +
+  theme(legend.position = "none")
+
+# Combine plots
+(p1 | p2) / p3
+```
+
+# Metadata Integration
+
+## Handle Replicate Samples
+
+```{r handle-replicates}
+cat("=== HANDLING REPLICATE SAMPLES ===\n")
+
+# Identify replicate samples (ending with "rep")
+replicate_samples <- fov_mapping %>%
+  filter(grepl("rep$", sample)) %>%
+  pull(sample) %>%
+  unique()
+
+if(length(replicate_samples) > 0) {
+  cat("Replicate samples found:", length(replicate_samples), "\n")
+  cat("  ", paste(replicate_samples, collapse = ", "), "\n\n")
+
+  # Create mapping of replicate to base sample
+  fov_mapping <- fov_mapping %>%
+    mutate(
+      sample_base = gsub("rep$", "", sample),  # Remove "rep" suffix
+      is_replicate = grepl("rep$", sample)
+    )
+
+  cat("✓ Replicates mapped to base samples\n")
+
+  # Show replicate mapping
+  rep_mapping <- fov_mapping %>%
+    filter(is_replicate) %>%
+    distinct(sample, sample_base) %>%
+    arrange(as.numeric(sample_base))
+
+  cat("\nReplicate to base sample mapping:\n")
+  datatable(rep_mapping,
+            caption = "Replicate Sample Mapping",
+            options = list(pageLength = 15, dom = 't'),
+            rownames = FALSE)
+
+} else {
+  cat("No replicate samples found\n")
+  fov_mapping$sample_base <- fov_mapping$sample
+  fov_mapping$is_replicate <- FALSE
+}
+```
+
+## Merge FOV and Sample Information
+
+```{r merge-metadata}
+cat("Merging FOV mapping with sample metadata...\n")
+
+# Merge using base sample ID for metadata lookup
+complete_metadata <- fov_mapping %>%
+  left_join(sample_metadata, by = c("sample_base" = "sample"))
+
+cat("✓ Metadata merged\n")
+cat("  Total entries:", nrow(complete_metadata), "\n")
+cat("  Entries with complete metadata:",
+    sum(!is.na(complete_metadata$organ)), "\n")
+
+# Check for samples still missing after replicate handling
+missing_samples <- complete_metadata %>%
+  filter(is.na(organ)) %>%
+  pull(sample_base) %>%
+  unique()
+
+if(length(missing_samples) > 0) {
+  cat("\n⚠️  Base samples not found in sample metadata:\n")
+  cat("  ", paste(missing_samples, collapse = ", "), "\n")
+
+  # Show which FOVs are affected
+  missing_fovs <- complete_metadata %>%
+    filter(is.na(organ)) %>%
+    pull(fov)
+
+  cat("  Affected FOVs:", length(missing_fovs), "\n")
+  cat("  FOV range:", min(missing_fovs), "-", max(missing_fovs), "\n")
+} else {
+  cat("✓ All samples (including replicates) now have metadata\n")
+}
+
+# Add replicate information to metadata
+complete_metadata <- complete_metadata %>%
+  mutate(
+    sample_original = sample,
+    replicate_status = ifelse(is_replicate, "Replicate", "Original")
+  ) %>%
+  select(-is_replicate)  # Remove temporary flag column
+```
+
+## Integrate with Seurat Object
+
+```{r integrate-seurat}
+cat("Integrating metadata with Seurat object...\n")
+
+# Check FOV column
+if(!"fov" %in% colnames(mouse_tma@meta.data)) {
+  stop("ERROR: No 'fov' column in Seurat metadata")
+}
+
+# FOV coverage check
+fov_na_count <- sum(is.na(mouse_tma@meta.data$fov))
+fov_valid_count <- sum(!is.na(mouse_tma@meta.data$fov))
+fov_coverage_pct <- round(fov_valid_count / ncol(mouse_tma) * 100, 1)
+
+cat("\nFOV Coverage:\n")
+cat("  Cells with FOV:", format(fov_valid_count, big.mark = ","),
+    "(", fov_coverage_pct, "%)\n")
+cat("  Cells without FOV:", format(fov_na_count, big.mark = ","), "\n")
+
+# Convert FOV to numeric and merge
+mouse_tma@meta.data$fov <- as.numeric(as.character(mouse_tma@meta.data$fov))
+complete_metadata$fov <- as.numeric(complete_metadata$fov)
+
+mouse_tma_meta <- mouse_tma@meta.data %>%
+  rownames_to_column("cell_barcode") %>%
+  left_join(complete_metadata, by = "fov") %>%
+  column_to_rownames("cell_barcode")
+
+mouse_tma@meta.data <- mouse_tma_meta
+
+cat("✓ Metadata integration completed\n")
+```
+
+# Quality Control
+
+## Metadata Coverage Assessment
+
+```{r qc-coverage}
+cat("=== METADATA COVERAGE ASSESSMENT ===\n\n")
+
+# Calculate coverage statistics
+cells_with_sample <- sum(!is.na(mouse_tma@meta.data$sample_base))
+cells_with_organ <- sum(!is.na(mouse_tma@meta.data$organ))
+cells_with_diagnosis <- sum(!is.na(mouse_tma@meta.data$histological_diagnosis))
+total_cells <- ncol(mouse_tma)
+
+coverage_df <- data.frame(
+  Metadata = c("Sample ID", "Organ", "Histological Diagnosis"),
+  Cells_with_Data = c(cells_with_sample, cells_with_organ, cells_with_diagnosis),
+  Percentage = round(c(cells_with_sample, cells_with_organ, cells_with_diagnosis) /
+                       total_cells * 100, 2)
+)
+
+datatable(coverage_df,
+          caption = "Metadata Coverage Statistics",
+          options = list(dom = 't'))
+
+# Visualize coverage
+ggplot(coverage_df, aes(x = Metadata, y = Percentage, fill = Metadata)) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = paste0(Percentage, "%")), vjust = -0.5, size = 5) +
+  theme_minimal() +
+  labs(title = "Metadata Coverage Across All Cells",
+       y = "Percentage of Cells (%)") +
+  scale_fill_brewer(palette = "Set2") +
+  theme(legend.position = "none",
+        axis.text.x = element_text(size = 12)) +
+  ylim(0, 105)
+```
+
+## Cell Distribution by Sample
+
+```{r qc-cell-distribution, fig.width=14, fig.height=8}
+# Cell counts per sample (using base sample ID)
+cell_counts <- mouse_tma@meta.data %>%
+  filter(!is.na(sample_base)) %>%
+  count(sample_base, sample_original, replicate_status, organ,
+        histological_diagnosis, type) %>%
+  arrange(desc(n))
+
+datatable(cell_counts,
+          caption = "Cell Counts by Sample",
+          options = list(pageLength = 15, scrollX = TRUE),
+          filter = 'top')
+
+# Visualize cell distribution
+p1 <- cell_counts %>%
+  ggplot(aes(x = reorder(sample_base, n), y = n, fill = organ)) +
+  geom_col() +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Cell Count Distribution by Sample (Base ID)",
+       x = "Sample", y = "Number of Cells", fill = "Organ") +
+  scale_fill_brewer(palette = "Set3")
+
+p2 <- cell_counts %>%
+  ggplot(aes(x = organ, y = n, fill = type)) +
+  geom_boxplot() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(title = "Cell Count Distribution by Organ",
+       x = "Organ", y = "Number of Cells", fill = "Type") +
+  scale_fill_brewer(palette = "Set2")
+
+# Replicate vs Original comparison
+p3 <- mouse_tma@meta.data %>%
+  filter(!is.na(replicate_status)) %>%
+  count(replicate_status) %>%
+  ggplot(aes(x = replicate_status, y = n, fill = replicate_status)) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = format(n, big.mark = ",")), vjust = -0.5) +
+  theme_minimal() +
+  labs(title = "Cell Distribution: Original vs Replicate Samples",
+       x = "Sample Type", y = "Number of Cells") +
+  scale_fill_brewer(palette = "Set1") +
+  theme(legend.position = "none")
+
+(p1 / p2) | p3
+```
+
+## RNA Quality Metrics
+
+```{r qc-rna-metrics, fig.width=14, fig.height=10}
+# Basic QC metrics
+qc_summary <- mouse_tma@meta.data %>%
+  summarise(
+    total_cells = n(),
+    median_nCount = median(nCount_RNA, na.rm = TRUE),
+    median_nFeature = median(nFeature_RNA, na.rm = TRUE),
+    mean_nCount = mean(nCount_RNA, na.rm = TRUE),
+    mean_nFeature = mean(nFeature_RNA, na.rm = TRUE)
+  )
+
+cat("Overall QC Summary:\n")
+print(qc_summary)
+
+# QC metrics by organ
+qc_by_organ <- mouse_tma@meta.data %>%
+  filter(!is.na(organ)) %>%
+  group_by(organ) %>%
+  summarise(
+    n_cells = n(),
+    median_nCount_RNA = median(nCount_RNA, na.rm = TRUE),
+    median_nFeature_RNA = median(nFeature_RNA, na.rm = TRUE),
+    mean_nCount_RNA = mean(nCount_RNA, na.rm = TRUE),
+    mean_nFeature_RNA = mean(nFeature_RNA, na.rm = TRUE)
+  )
+
+datatable(qc_by_organ,
+          caption = "QC Metrics by Organ",
+          options = list(scrollX = TRUE)) %>%
+  formatRound(columns = 2:6, digits = 0)
+
+# Visualize QC metrics
+p1 <- ggplot(mouse_tma@meta.data, aes(x = nCount_RNA)) +
+  geom_histogram(bins = 100, fill = "steelblue", alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Distribution of RNA Counts per Cell",
+       x = "RNA Count", y = "Number of Cells") +
+  scale_x_log10()
+
+p2 <- ggplot(mouse_tma@meta.data, aes(x = nFeature_RNA)) +
+  geom_histogram(bins = 100, fill = "coral", alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Distribution of Features per Cell",
+       x = "Number of Features", y = "Number of Cells") +
+  scale_x_log10()
+
+p3 <- ggplot(mouse_tma@meta.data, aes(x = nCount_RNA, y = nFeature_RNA)) +
+  geom_point(alpha = 0.1, size = 0.5) +
+  geom_smooth(method = "lm", color = "red") +
+  theme_minimal() +
+  labs(title = "RNA Count vs Feature Count",
+       x = "RNA Count", y = "Number of Features") +
+  scale_x_log10() +
+  scale_y_log10()
+
+p4 <- mouse_tma@meta.data %>%
+  filter(!is.na(organ)) %>%
+  ggplot(aes(x = organ, y = nFeature_RNA, fill = organ)) +
+  geom_violin() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none") +
+  labs(title = "Feature Distribution by Organ",
+       x = "Organ", y = "Number of Features") +
+  scale_y_log10()
+
+(p1 | p2) / (p3 | p4)
+```
+
+## Negative Probe Analysis
+
+```{r qc-negative-probes, fig.width=12, fig.height=6}
+# Check for negative probe data
+assay_names <- names(mouse_tma@assays)
+has_negprobes <- "negprobes" %in% assay_names
+
+if(has_negprobes) {
+  cat("✓ Negative probe assay available\n")
+} else {
+  cat("ℹ️  No negative probe assay found in object\n")
+}
+
+# Check for median_negprobes column in metadata
+if("median_negprobes" %in% colnames(mouse_tma@meta.data)) {
+  cat("✓ Median negative probe data available in metadata\n")
+
+  p1 <- ggplot(mouse_tma@meta.data, aes(x = median_negprobes)) +
+    geom_histogram(bins = 100, fill = "darkred", alpha = 0.7) +
+    theme_minimal() +
+    labs(title = "Distribution of Median Negative Probe Counts",
+         x = "Median Negative Probe Count", y = "Number of Cells")
+
+  p2 <- mouse_tma@meta.data %>%
+    filter(!is.na(organ)) %>%
+    ggplot(aes(x = organ, y = median_negprobes, fill = organ)) +
+    geom_boxplot() +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "none") +
+    labs(title = "Negative Probe Counts by Organ",
+         x = "Organ", y = "Median Negative Probe Count")
+
+  print(p1 | p2)
+
+  # Summary statistics
+  neg_summary <- mouse_tma@meta.data %>%
+    filter(!is.na(organ)) %>%
+    group_by(organ) %>%
+    summarise(
+      median_neg = median(median_negprobes, na.rm = TRUE),
+      mean_neg = mean(median_negprobes, na.rm = TRUE),
+      sd_neg = sd(median_negprobes, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  cat("\nNegative probe statistics by organ:\n")
+  datatable(neg_summary,
+            caption = "Negative Probe Summary by Organ",
+            options = list(dom = 't')) %>%
+    formatRound(columns = 2:4, digits = 2)
+
+} else {
+  cat("⚠️  No median negative probe data found in metadata\n")
+  cat("   This may indicate the data was not processed with negative controls\n")
+}
+```
+
+# Sample Filtering
+
+## Exclude Spleen Samples
+
+```{r filter-spleen}
+cat("=== FILTERING OUT SPLEEN SAMPLES ===\n")
+
+# Count cells before filtering
+cells_before <- ncol(mouse_tma)
+spleen_cells <- sum(mouse_tma@meta.data$organ == "Spleen", na.rm = TRUE)
+
+cat("Cells before filtering:", format(cells_before, big.mark = ","), "\n")
+cat("Spleen cells to exclude:", format(spleen_cells, big.mark = ","), "\n")
+
+if(spleen_cells > 0) {
+  # Show spleen samples being excluded
+  spleen_samples <- mouse_tma@meta.data %>%
+    filter(organ == "Spleen") %>%
+    count(sample, histological_diagnosis) %>%
+    arrange(sample)
+
+  cat("\nSpleen samples to be excluded:\n")
+  print(spleen_samples)
+
+  # Create list of cells to keep (exclude spleen)
+  cells_to_keep <- rownames(mouse_tma@meta.data)[
+    is.na(mouse_tma@meta.data$organ) | mouse_tma@meta.data$organ != "Spleen"
+  ]
+
+  # Subset Seurat object
+  mouse_tma <- mouse_tma[, cells_to_keep]
+
+  cells_after <- ncol(mouse_tma)
+  cat("\n✓ Filtering completed\n")
+  cat("  Cells after filtering:", format(cells_after, big.mark = ","), "\n")
+  cat("  Cells removed:", format(cells_before - cells_after, big.mark = ","), "\n")
+
+  # Updated organ distribution
+  cat("\nOrgan distribution after excluding spleen:\n")
+  organ_counts_filtered <- table(mouse_tma@meta.data$organ, useNA = "ifany")
+  print(organ_counts_filtered)
+
+  # Visualize remaining organs
+  remaining_samples <- mouse_tma@meta.data %>%
+    filter(!is.na(organ)) %>%
+    count(organ, type) %>%
+    arrange(desc(n))
+
+  p <- ggplot(remaining_samples, aes(x = reorder(organ, n), y = n, fill = type)) +
+    geom_col() +
+    coord_flip() +
+    theme_minimal() +
+    labs(title = "Remaining Sample Distribution by Organ (Spleen Excluded)",
+         x = "Organ", y = "Number of Cells", fill = "Type") +
+    scale_fill_brewer(palette = "Set2")
+
+  print(p)
+
+} else {
+  cat("No spleen samples found in the dataset\n")
+}
+```
+
+# Batch Correction and Integration
+
+## Seurat CCA Integration by Sample
+
+```{r seurat-cca-integration}
+cat("=== SEURAT CCA INTEGRATION BY SAMPLE ===\n")
+
+# Split object by sample_base (not by slide)
+cat("Splitting object by sample...\n")
+samples_list <- SplitObject(mouse_tma, split.by = "sample_base")
+
+cat("✓ Object split into", length(samples_list), "samples\n")
+cat("  Sample IDs:", paste(names(samples_list), collapse = ", "), "\n")
+
+# Display sample sizes
+sample_sizes <- sapply(samples_list, ncol)
+cat("\nCells per sample:\n")
+for(s in names(sample_sizes)) {
+  cat(sprintf("  Sample %s: %s cells\n", s, format(sample_sizes[s], big.mark = ",")))
+}
+
+# Normalize each sample separately using SCTransform
+cat("\nRunning SCTransform normalization on each sample...\n")
+samples_list <- lapply(samples_list, function(x) {
+  SCTransform(x, verbose = FALSE)
+})
+cat("✓ SCTransform completed for all samples\n")
+
+# Select integration features
+cat("\nSelecting integration features...\n")
+features <- SelectIntegrationFeatures(object.list = samples_list, nfeatures = 3000)
+cat("✓ Selected", length(features), "integration features\n")
+
+# Prepare for integration
+cat("\nPreparing data for CCA integration...\n")
+samples_list <- PrepSCTIntegration(object.list = samples_list, anchor.features = features)
+
+# Find integration anchors using CCA method
+cat("\nFinding integration anchors using CCA...\n")
+cat("  (This may take several minutes depending on dataset size)\n")
+integration_anchors <- FindIntegrationAnchors(
+  object.list = samples_list,
+  normalization.method = "SCT",
+  anchor.features = features,
+  reduction = "cca",
+  dims = 1:30,
+  verbose = FALSE
+)
+cat("✓ Integration anchors identified\n")
+
+# Integrate data
+cat("\nIntegrating data across samples...\n")
+mouse_tma_integrated <- IntegrateData(
+  anchorset = integration_anchors,
+  normalization.method = "SCT",
+  dims = 1:30,
+  verbose = FALSE
+)
+cat("✓ Integration completed successfully\n")
+
+# Set default assay to integrated
+DefaultAssay(mouse_tma_integrated) <- "integrated"
+
+# Run dimensionality reduction on integrated data
+cat("\nPerforming dimensionality reduction on integrated data...\n")
+mouse_tma_integrated <- RunPCA(mouse_tma_integrated, npcs = 50, verbose = FALSE)
+mouse_tma_integrated <- RunUMAP(mouse_tma_integrated, dims = 1:30, verbose = FALSE)
+mouse_tma_integrated <- FindNeighbors(mouse_tma_integrated, dims = 1:30, verbose = FALSE)
+mouse_tma_integrated <- FindClusters(mouse_tma_integrated, resolution = 0.6, verbose = FALSE)
+cat("✓ PCA, UMAP, and clustering completed\n")
+
+cat("\n=== INTEGRATION SUMMARY ===\n")
+cat("Integrated object:\n")
+cat("  Cells:", format(ncol(mouse_tma_integrated), big.mark = ","), "\n")
+cat("  Features:", format(nrow(mouse_tma_integrated), big.mark = ","), "\n")
+cat("  Assays:", paste(names(mouse_tma_integrated@assays), collapse = ", "), "\n")
+cat("  Samples integrated:", length(samples_list), "\n")
+```
+
+## Visualize Integration Results
+
+```{r visualize-integration, fig.width=16, fig.height=12}
+# Compare before and after integration
+# Note: For "before", we'll create a quick non-integrated UMAP for comparison
+
+# Create non-integrated version for comparison
+cat("Creating non-integrated reference for comparison...\n")
+mouse_tma_nointegration <- mouse_tma
+DefaultAssay(mouse_tma_nointegration) <- "RNA"
+mouse_tma_nointegration <- SCTransform(mouse_tma_nointegration, verbose = FALSE)
+mouse_tma_nointegration <- RunPCA(mouse_tma_nointegration, npcs = 50, verbose = FALSE)
+mouse_tma_nointegration <- RunUMAP(mouse_tma_nointegration, dims = 1:30, verbose = FALSE)
+
+# Plot comparisons
+p1 <- DimPlot(mouse_tma_nointegration, reduction = "umap", group.by = "sample_base",
+              pt.size = 0.5) +
+  ggtitle("Without Integration - Colored by Sample") +
+  theme(legend.position = "right")
+
+p2 <- DimPlot(mouse_tma_integrated, reduction = "umap", group.by = "sample_base",
+              pt.size = 0.5) +
+  ggtitle("With CCA Integration - Colored by Sample") +
+  theme(legend.position = "right")
+
+p3 <- DimPlot(mouse_tma_nointegration, reduction = "umap", group.by = "organ",
+              pt.size = 0.5) +
+  ggtitle("Without Integration - Colored by Organ") +
+  theme(legend.position = "right")
+
+p4 <- DimPlot(mouse_tma_integrated, reduction = "umap", group.by = "organ",
+              pt.size = 0.5) +
+  ggtitle("With CCA Integration - Colored by Organ") +
+  theme(legend.position = "right")
+
+# Display comparison
+(p1 | p2) / (p3 | p4)
+
+cat("✓ Integration visualization completed\n")
+cat("\nInterpretation:\n")
+cat("  - Without integration: Cells often cluster by sample/batch\n")
+cat("  - With CCA integration: Technical variation reduced, biological variation retained\n")
+cat("  - Look for better mixing of samples and clearer biological groupings\n")
+```
+
+## Integration Quality Assessment
+
+```{r integration-qc}
+# Calculate integration quality metrics
+cat("=== INTEGRATION QUALITY METRICS ===\n\n")
+
+# Sample mixing score (simple version)
+# Calculate average distance to nearest neighbor from different sample
+DefaultAssay(mouse_tma_integrated) <- "integrated"
+
+# Display cells per sample in integrated object
+cells_per_sample_integrated <- table(mouse_tma_integrated@meta.data$sample_base)
+cat("Cells per sample after integration:\n")
+print(cells_per_sample_integrated)
+
+# Display cells per organ
+if("organ" %in% colnames(mouse_tma_integrated@meta.data)) {
+  cells_per_organ <- table(mouse_tma_integrated@meta.data$organ, useNA = "ifany")
+  cat("\nCells per organ after integration:\n")
+  print(cells_per_organ)
+}
+
+# Check for any lost cells during integration
+cells_before_integration <- ncol(mouse_tma)
+cells_after_integration <- ncol(mouse_tma_integrated)
+
+cat("\nCell count check:\n")
+cat("  Before integration:", format(cells_before_integration, big.mark = ","), "\n")
+cat("  After integration:", format(cells_after_integration, big.mark = ","), "\n")
+
+if(cells_before_integration == cells_after_integration) {
+  cat("  ✓ All cells retained during integration\n")
+} else {
+  cat("  ⚠️ Cell count mismatch - some cells may have been filtered\n")
+}
+
+# Display cluster distribution
+cat("\nCluster distribution after integration:\n")
+cluster_counts <- table(mouse_tma_integrated@meta.data$seurat_clusters)
+print(cluster_counts)
+```
+
+## Save Integrated Object
+
+```{r save-integrated}
+# Save integrated object
+integrated_output_file <- file.path(output_dir, "mouse_TMA_annotated_integrated.rds")
+saveRDS(mouse_tma_integrated, file = integrated_output_file)
+cat("✓ Integrated Seurat object saved to:", integrated_output_file, "\n")
+
+# Replace non-integrated object with integrated version for downstream analysis
+mouse_tma <- mouse_tma_integrated
+cat("✓ Default mouse_tma object now contains integrated data\n")
+cat("  For downstream analyses, use the integrated object\n")
+```
+
+# Alternative Integration Methods (Commented Out)
+
+The following integration methods are available but not currently in use.
+To use an alternative method, uncomment the relevant section below.
+
+## Harmony Integration (Commented)
+
+```{r harmony-integration, eval=FALSE}
+# # Alternative Method 1: Harmony Integration
+# # Harmony is faster than CCA and works well for large datasets
+#
+# library(harmony)
+#
+# cat("=== HARMONY INTEGRATION ===\n")
+#
+# # Run standard Seurat workflow first
+# mouse_tma_harmony <- mouse_tma
+# DefaultAssay(mouse_tma_harmony) <- "RNA"
+# mouse_tma_harmony <- SCTransform(mouse_tma_harmony, verbose = FALSE)
+# mouse_tma_harmony <- RunPCA(mouse_tma_harmony, npcs = 50, verbose = FALSE)
+#
+# # Run Harmony integration
+# cat("Running Harmony integration by sample...\n")
+# mouse_tma_harmony <- RunHarmony(
+#   mouse_tma_harmony,
+#   group.by.vars = "sample_base",
+#   reduction = "pca",
+#   dims.use = 1:30,
+#   verbose = FALSE
+# )
+#
+# # Run UMAP on harmony reduction
+# mouse_tma_harmony <- RunUMAP(mouse_tma_harmony, reduction = "harmony", dims = 1:30, verbose = FALSE)
+# mouse_tma_harmony <- FindNeighbors(mouse_tma_harmony, reduction = "harmony", dims = 1:30, verbose = FALSE)
+# mouse_tma_harmony <- FindClusters(mouse_tma_harmony, resolution = 0.6, verbose = FALSE)
+#
+# cat("✓ Harmony integration completed\n")
+#
+# # Visualize
+# DimPlot(mouse_tma_harmony, reduction = "umap", group.by = "sample_base", pt.size = 0.5) +
+#   ggtitle("Harmony Integration - Colored by Sample")
+```
+
+## Standard Seurat RPCA Integration (Commented)
+
+```{r rpca-integration, eval=FALSE}
+# # Alternative Method 2: Seurat RPCA Integration
+# # RPCA is faster than CCA and more scalable
+#
+# cat("=== SEURAT RPCA INTEGRATION ===\n")
+#
+# # Split and normalize (same as CCA)
+# samples_list_rpca <- SplitObject(mouse_tma, split.by = "sample_base")
+# samples_list_rpca <- lapply(samples_list_rpca, function(x) {
+#   SCTransform(x, verbose = FALSE)
+# })
+#
+# # Select features and prepare
+# features_rpca <- SelectIntegrationFeatures(object.list = samples_list_rpca, nfeatures = 3000)
+# samples_list_rpca <- PrepSCTIntegration(object.list = samples_list_rpca, anchor.features = features_rpca)
+#
+# # Run PCA on each dataset
+# samples_list_rpca <- lapply(samples_list_rpca, function(x) {
+#   RunPCA(x, features = features_rpca, verbose = FALSE)
+# })
+#
+# # Find anchors using RPCA
+# cat("Finding integration anchors using RPCA...\n")
+# anchors_rpca <- FindIntegrationAnchors(
+#   object.list = samples_list_rpca,
+#   normalization.method = "SCT",
+#   anchor.features = features_rpca,
+#   reduction = "rpca",
+#   dims = 1:30,
+#   verbose = FALSE
+# )
+#
+# # Integrate
+# mouse_tma_rpca <- IntegrateData(
+#   anchorset = anchors_rpca,
+#   normalization.method = "SCT",
+#   dims = 1:30,
+#   verbose = FALSE
+# )
+#
+# # Dimensionality reduction
+# DefaultAssay(mouse_tma_rpca) <- "integrated"
+# mouse_tma_rpca <- RunPCA(mouse_tma_rpca, npcs = 50, verbose = FALSE)
+# mouse_tma_rpca <- RunUMAP(mouse_tma_rpca, dims = 1:30, verbose = FALSE)
+# mouse_tma_rpca <- FindNeighbors(mouse_tma_rpca, dims = 1:30, verbose = FALSE)
+# mouse_tma_rpca <- FindClusters(mouse_tma_rpca, resolution = 0.6, verbose = FALSE)
+#
+# cat("✓ RPCA integration completed\n")
+#
+# # Visualize
+# DimPlot(mouse_tma_rpca, reduction = "umap", group.by = "sample_base", pt.size = 0.5) +
+#   ggtitle("RPCA Integration - Colored by Sample")
+```
+
+# Data Export
+
+## Save Annotated Object
+
+```{r save-object}
+# Save annotated Seurat object (without spleen)
+output_dir <- file.path(project_root, "Hatim_mouse_TMA_CosMx2_09_10_2025_13_48_10_635/saved_objs_Yong")
+output_file <- file.path(output_dir, "mouse_TMA_annotated.rds")
+
+saveRDS(mouse_tma, file = output_file)
+cat("✓ Annotated Seurat object saved to:", output_file, "\n")
+cat("  Note: Spleen samples have been excluded from this object\n")
+```
+
+## Export Metadata Summary
+
+```{r export-summary}
+# Create comprehensive metadata summary (spleen excluded, with replicate info)
+metadata_summary <- mouse_tma@meta.data %>%
+  filter(!is.na(sample_base)) %>%
+  group_by(sample_base, sample_original, replicate_status, organ,
+           histological_diagnosis, type, physical_tag) %>%
+  summarise(
+    cell_count = n(),
+    median_nCount_RNA = median(nCount_RNA, na.rm = TRUE),
+    median_nFeature_RNA = median(nFeature_RNA, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(as.numeric(sample_base))
+
+summary_file <- file.path(output_dir, "mouse_TMA_metadata_summary.csv")
+write.csv(metadata_summary, summary_file, row.names = FALSE)
+cat("✓ Metadata summary exported to:", summary_file, "\n")
+cat("  Note: Spleen samples excluded from summary\n")
+
+datatable(metadata_summary,
+          caption = "Final Metadata Summary for Export (Spleen Excluded)",
+          extensions = 'Buttons',
+          options = list(dom = 'Bfrtip',
+                         buttons = list('copy', 'csv', 'excel'),
+                         pageLength = 15,
+                         scrollX = TRUE))
+```
+
+
+
+# Summary
+
+## Key Findings
+
+1. **Dataset Composition**:
+   - Total cells: `r format(ncol(mouse_tma), big.mark = ",")`
+   - Total features: `r format(nrow(mouse_tma), big.mark = ",")`
+   - Unique samples: `r length(unique(mouse_tma@meta.data$sample[!is.na(mouse_tma@meta.data$sample)]))`
+
+2. **Sample Categories**:
+   - Organs: `r paste(sort(unique(mouse_tma@meta.data$organ[!is.na(mouse_tma@meta.data$organ)])), collapse = ", ")`
+   - Mouse and Human xenograft samples included
+   - **Note**: Spleen samples have been excluded from downstream analysis
+
+3. **Data Quality**:
+   - Metadata coverage: `r round(cells_with_organ/total_cells*100, 1)`% of cells have organ information
+   - RNA quality metrics within expected ranges
+   - Spleen samples removed: `r format(spleen_cells, big.mark = ",")`
+
+4. **Next Steps**:
+   - **Subset data by tissue/organ before proceeding: same as the color indication in excel file**
+   - Perform tissue-specific normalization and dimensionality reduction
+   - Apply cell type classification with tissue-appropriate InSituType reference profiles
+   - Conduct comparative analysis **within each tissue** (e.g., tumor vs control in brain)
+  
+
+---
+
+*Analysis completed: `r format(Sys.Date(), '%B %d, %Y')`*

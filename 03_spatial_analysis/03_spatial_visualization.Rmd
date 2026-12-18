@@ -1,0 +1,1609 @@
+---
+title: "Spatial Analysis - Mouse Brain TMA (04/29/2026)"
+author: |
+  |
+  | Investigator: Drs. Hatim Sabaawy and Sharon Pine
+  | Biostatistician: Yonghua Zhuang
+  |
+  | Report generated: `r format(Sys.Date(), '%m/%d/%Y')`
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    number_sections: true
+    fig_width: 14
+    fig_height: 12
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 14,
+  fig.height = 12,
+  dpi = 300,
+  cache = FALSE
+)
+```
+
+<script>
+$(document).ready(function() {
+  $("p img, div.figure img, div img").each(function() {
+    var src = $(this).attr("src");
+    if (src && !$(this).parent().is("a")) {
+      $(this).css("cursor", "zoom-in");
+      $(this).attr("title", "Click to open in new tab");
+      $(this).wrap('<a href="' + src + '" target="_blank"></a>');
+    }
+  });
+});
+</script>
+
+# Analysis Overview
+
+This analysis performs **spatial analysis** on the annotated mouse brain TMA data, leveraging cell type annotations from the initial clustering and annotation workflow.
+
+**Objectives**:
+- Visualize spatial distribution of cell types across FOVs
+- Analyze spatial co-localization patterns
+- Identify spatial niches and cellular neighborhoods
+- Examine spatial expression patterns of Type 1/Type 2 markers
+- Compare spatial organization across tumor types and samples
+
+# Data Loading
+
+## Load Required Libraries
+
+```{r load-libraries}
+# Load required libraries
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(pheatmap)
+library(patchwork)
+library(viridis)
+library(DT)
+library(readxl)
+
+# Spatial analysis packages
+library(spatstat)  # Spatial statistics
+library(spdep)     # Spatial dependence
+
+cat("✓ All required packages loaded successfully\n")
+
+# Set options
+options(scipen = 999)
+options(Seurat.object.assay.version = "v5")
+```
+
+## Load Annotated Seurat Object
+
+```{r load-annotated-data}
+cat("Loading annotated Mouse TMA brain object...\n\n")
+
+# Path to annotated object from Step 1
+save_dir <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Hatim_mouse_TMA_CosMx2_09_10_2025_13_48_10_635/saved_objs_Yong"
+
+# Choose which annotated object to load
+use_rePDOX <- FALSE  # Set to FALSE to use noPDOX object (mouse brain samples 1-7, excluding PDX/PDOX/NSG1)
+
+# Find the most recent annotated file
+annotated_files <- list.files(save_dir,
+                              pattern = paste0("mouse_TMA_brain_annotated_",
+                                             ifelse(use_rePDOX, "rePDOX", "noPDOX"),
+                                             "_.*\\.rds"),
+                              full.names = TRUE)
+
+if(length(annotated_files) == 0) {
+  stop("❌ No annotated object found. Please run Type1_Type2_Markers_Analysis.Rmd first.")
+}
+
+# Use most recent file
+seurat_path <- annotated_files[length(annotated_files)]
+
+if(file.exists(seurat_path)) {
+  mouse_tma <- readRDS(seurat_path)
+  analysis_type <- ifelse(use_rePDOX, "rePDOX (all brain samples incl. PDX/PDOX)", "noPDOX (mouse brain samples 1-7, excl. PDX/PDOX/NSG1)")
+
+  cat("✓ Loaded annotated brain object:", analysis_type, "\n")
+  cat(sprintf("  File: %s\n", basename(seurat_path)))
+  cat(sprintf("  - Total cells: %s\n", format(ncol(mouse_tma), big.mark = ",")))
+  cat(sprintf("  - Features: %s\n", format(nrow(mouse_tma), big.mark = ",")))
+  cat(sprintf("  - Assays: %s\n", paste(names(mouse_tma@assays), collapse = ", ")))
+
+  # Apply finalized cluster annotations from Excel
+  library(readxl)
+  final_xlsx <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Final_Cluster_Annotation_HES_LLM.xlsx"
+  # Shift seurat_clusters to 1-based numbering (0 → 1, 1 → 2, ...)
+  if("seurat_clusters" %in% colnames(mouse_tma@meta.data)) {
+    mouse_tma$seurat_clusters <- factor(
+      as.numeric(as.character(mouse_tma$seurat_clusters)) + 1
+    )
+    cat("✓ Cluster numbering shifted to 1-based\n")
+  }
+
+  if(file.exists(final_xlsx)) {
+    final_df <- as.data.frame(read_excel(final_xlsx))
+    final_df$Final_Name <- trimws(sub("^[0-9]+[-\u2013] *", "", final_df[["Final cluster name"]]))
+    # Excel uses 0-based cluster IDs; seurat_clusters is now 1-based, so subtract 1 for lookup
+    final_annotation <- setNames(final_df$Final_Name, as.character(final_df$Cluster))
+    # Final cluster names loaded directly from Final_Cluster_Annotation_HES_LLM.xlsx
+    # No manual overrides needed — all annotations are maintained in the Excel file
+    final_vec <- final_annotation[as.character(as.numeric(as.character(mouse_tma$seurat_clusters)) - 1)]
+    names(final_vec) <- colnames(mouse_tma)
+    mouse_tma <- AddMetaData(mouse_tma, metadata = final_vec, col.name = "Final_Annotation")
+    cat("✓ Final cluster annotations loaded from Excel\n")
+  } else {
+    warning("Final annotation Excel file not found - falling back to seurat_clusters")
+    mouse_tma$Final_Annotation <- as.character(mouse_tma$seurat_clusters)
+  }
+
+  # Define tumor cell populations (consistent with Type1_Type2_Markers_Analysis_Final_04012026.Rmd)
+  # Cluster 5 (0-based: 4) overridden to "tumor-associated macrophage/myeloid cells"
+  tumor_annotations <- c(
+    "Cycling OPC-like glioma cells",
+    "Cycling OPC-like proneuronal glioma cells"
+  )
+  cat(sprintf("✓ Tumor annotations defined: %s\n",
+              paste(tumor_annotations, collapse = ", ")))
+
+  # Check for required metadata
+  required_cols <- c("Final_Annotation", "sample")
+  missing_cols <- setdiff(required_cols, colnames(mouse_tma@meta.data))
+
+  if(length(missing_cols) > 0) {
+    stop(sprintf("❌ Missing required metadata columns: %s",
+                 paste(missing_cols, collapse = ", ")))
+  }
+
+  cat("\n✓ Required annotations present:\n")
+  cat(sprintf("  - Cluster annotations: %d unique types\n",
+              length(unique(mouse_tma@meta.data$Final_Annotation))))
+  cat(sprintf("  - Samples: %s\n",
+              paste(unique(mouse_tma@meta.data$sample), collapse = ", ")))
+
+  if("histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+    cat(sprintf("  - Diagnoses: %s\n",
+                paste(unique(mouse_tma@meta.data$histological_diagnosis), collapse = ", ")))
+  }
+
+} else {
+  stop("❌ Annotated object not found at:", seurat_path)
+}
+
+# Set RNA assay as default
+DefaultAssay(mouse_tma) <- "RNA"
+```
+
+## Check Spatial Coordinates
+
+```{r check-spatial-coords}
+cat("\n=== Checking Spatial Coordinate Information ===\n\n")
+
+# Check for spatial coordinate columns
+spatial_cols <- c("fov", "x_FOV_px", "y_FOV_px", "x_slide_mm", "y_slide_mm")
+available_spatial <- spatial_cols[spatial_cols %in% colnames(mouse_tma@meta.data)]
+
+cat("Available spatial columns:\n")
+for(col in available_spatial) {
+  n_unique <- length(unique(mouse_tma@meta.data[[col]]))
+  cat(sprintf("  - %s: %d unique values\n", col, n_unique))
+}
+
+if(length(available_spatial) == 0) {
+  cat("\n⚠️  Warning: No spatial coordinate columns found.\n")
+  cat("   Spatial visualization will be limited.\n")
+} else {
+  cat("\n✓ Spatial coordinates available for analysis\n")
+}
+
+# Check FOV information
+if("fov" %in% colnames(mouse_tma@meta.data)) {
+  fov_summary <- mouse_tma@meta.data %>%
+    group_by(fov, sample) %>%
+    summarise(n_cells = n(), .groups = "drop") %>%
+    arrange(sample, fov)
+
+  cat("\n=== Cells per FOV by Sample ===\n\n")
+  print(as.data.frame(fov_summary), row.names = FALSE)
+}
+```
+
+# Spatial Visualization
+
+<!--
+## Cell Type Distribution Across FOVs
+
+```{r spatial-celltype-distribution, fig.width=20, fig.height=7}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Creating Spatial Cell Type Maps ===\n\n")
+
+  # Publication theme for spatial plots
+  spatial_theme <- theme_classic(base_size = 12) +
+    theme(axis.text  = element_text(size = 10, color = "black"),
+          axis.title = element_text(size = 11, face = "bold"),
+          plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+          legend.title = element_text(size = 10, face = "bold"),
+          legend.text  = element_text(size = 9),
+          panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8),
+          strip.text = element_text(size = 11, face = "bold"),
+          strip.background = element_rect(fill = "grey90", color = "black"))
+
+  # Get unique FOVs
+  fovs <- unique(mouse_tma@meta.data$fov)
+  fovs <- sort(fovs)
+  n_fovs <- length(fovs)
+
+  cat(sprintf("Plotting %d FOVs in groups of 3...\n\n", n_fovs))
+
+  # Plot in groups of 3
+  fov_groups <- split(fovs, ceiling(seq_along(fovs)/3))
+
+  for(group_idx in seq_along(fov_groups)) {
+    group_fovs <- fov_groups[[group_idx]]
+
+    plot_list <- list()
+
+    for(fov_id in group_fovs) {
+      fov_cells <- mouse_tma@meta.data$fov == fov_id
+      fov_data <- mouse_tma@meta.data[fov_cells, ]
+
+      fov_sample <- unique(fov_data$sample)[1]
+      n_cells <- format(sum(fov_cells), big.mark = ",")
+
+      p <- ggplot(fov_data,
+                  aes(x = x_FOV_px, y = y_FOV_px, color = Final_Annotation)) +
+        geom_point(size = 1.2, alpha = 0.8) +
+        spatial_theme +
+        coord_fixed() +
+        labs(title = sprintf("FOV %s (Sample %s)\n%s cells", fov_id, fov_sample, n_cells),
+             x = "X (pixels)", y = "Y (pixels)",
+             color = "Cell Type")
+
+      plot_list[[length(plot_list) + 1]] <- p
+    }
+
+    # Combine plots
+    combined <- wrap_plots(plot_list, ncol = 3, guides = "collect") &
+      theme(legend.position = "bottom")
+    print(combined)
+  }
+
+} else {
+  cat("⚠️  Spatial coordinates not available for visualization\n")
+}
+```
+
+## Tumor vs Non-Tumor Spatial Distribution
+
+```{r spatial-tumor-distribution, fig.width=20, fig.height=7}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Tumor vs Non-Tumor Spatial Distribution ===\n\n")
+
+  # tumor_annotations defined globally in load-annotated-data chunk
+
+  # Add tumor/non-tumor label
+  mouse_tma@meta.data$Cell_Category <- ifelse(
+    mouse_tma@meta.data$Final_Annotation %in% tumor_annotations,
+    "Tumor", "Non-Tumor"
+  )
+
+  # Plot each FOV in groups of 3
+  fovs <- sort(unique(mouse_tma@meta.data$fov))
+  fov_groups <- split(fovs, ceiling(seq_along(fovs)/3))
+
+  for(group_idx in seq_along(fov_groups)) {
+    group_fovs <- fov_groups[[group_idx]]
+    plot_list <- list()
+
+    for(fov_id in group_fovs) {
+      fov_cells <- mouse_tma@meta.data$fov == fov_id
+      fov_data <- mouse_tma@meta.data[fov_cells, ]
+
+      fov_sample <- unique(fov_data$sample)[1]
+      n_tumor <- sum(fov_data$Cell_Category == "Tumor")
+      n_nontumor <- sum(fov_data$Cell_Category == "Non-Tumor")
+      pct_tumor <- round(100 * n_tumor / nrow(fov_data), 1)
+
+      p <- ggplot(fov_data,
+                  aes(x = x_FOV_px, y = y_FOV_px, color = Cell_Category)) +
+        geom_point(size = 1.3, alpha = 0.8) +
+        scale_color_manual(values = c("Tumor" = "#E41A1C", "Non-Tumor" = "#377EB8")) +
+        spatial_theme +
+        coord_fixed() +
+        labs(title = sprintf("FOV %s (Sample %s)\nTumor: %.1f%%", fov_id, fov_sample, pct_tumor),
+             x = "X (pixels)", y = "Y (pixels)",
+             color = "Cell Category")
+
+      plot_list[[length(plot_list) + 1]] <- p
+    }
+
+    combined <- wrap_plots(plot_list, ncol = 3, guides = "collect") &
+      theme(legend.position = "bottom")
+    print(combined)
+  }
+
+} else {
+  cat("⚠️  Spatial coordinates not available\n")
+}
+```
+-->
+
+<!--
+# Spatial Expression of Type 1/Type 2 Markers
+
+## Spatial Distribution of Marker Expression
+
+```{r spatial-marker-expression, fig.width=20, fig.height=7}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data)) &&
+   all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) {
+
+  cat("\n=== Spatial Expression Patterns ===\n\n")
+
+  markers <- c("Egfr", "Sox9", "Erbb3")
+  marker_types <- c("Type 1", "Type 1", "Type 2")
+
+  fovs <- sort(unique(mouse_tma@meta.data$fov))
+  fov_groups <- split(fovs, ceiling(seq_along(fovs)/3))
+
+  for(marker_idx in seq_along(markers)) {
+    marker <- markers[marker_idx]
+    marker_type <- marker_types[marker_idx]
+
+    cat(sprintf("\n--- %s (%s) ---\n", marker, marker_type))
+
+    # Get expression values
+    expr_vals <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                         layer = "data")[marker, ])
+    mouse_tma@meta.data[[paste0(marker, "_expr")]] <- expr_vals
+
+    for(group_idx in seq_along(fov_groups)) {
+      group_fovs <- fov_groups[[group_idx]]
+      plot_list <- list()
+
+      for(fov_id in group_fovs) {
+        fov_cells <- mouse_tma@meta.data$fov == fov_id
+        fov_data <- mouse_tma@meta.data[fov_cells, ]
+
+        fov_sample <- unique(fov_data$sample)[1]
+        expr_col <- paste0(marker, "_expr")
+
+        p <- ggplot(fov_data,
+                    aes(x = x_FOV_px, y = y_FOV_px, color = .data[[expr_col]])) +
+          geom_point(size = 1.3, alpha = 0.85) +
+          scale_color_viridis_c(option = "plasma") +
+          spatial_theme +
+          coord_fixed() +
+          labs(title = sprintf("FOV %s (Sample %s)\n%s (%s)", fov_id, fov_sample, marker, marker_type),
+               x = "X (pixels)", y = "Y (pixels)",
+               color = "Expression")
+
+        plot_list[[length(plot_list) + 1]] <- p
+      }
+
+      combined <- wrap_plots(plot_list, ncol = 3, guides = "collect") &
+        theme(legend.position = "bottom")
+      print(combined)
+    }
+  }
+
+} else {
+  cat("⚠️  Spatial coordinates or markers not available\n")
+}
+```
+-->
+
+# Focused FOV Analysis
+
+## High-Resolution Cell and Transcript Visualization
+
+```{r fov-6-7-focused, fig.width=22, fig.height=20}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Focused Analysis: FOVs 6 and 7 ===\n\n")
+
+  # Define key transcripts to visualize
+  key_transcripts <- c("Egfr", "Sox9", "Erbb3", "Olig2", "Gfap")
+  available_transcripts <- key_transcripts[key_transcripts %in% rownames(mouse_tma)]
+
+  cat(sprintf("Available key transcripts: %s\n\n",
+              paste(available_transcripts, collapse = ", ")))
+
+  # FOVs to analyze - modify user_target_fovs to change which FOVs are shown
+  # Set to NULL to use all available FOVs
+  user_target_fovs <- c(6, 7)
+
+  # Print all available FOVs so the correct ones can be identified
+  available_fovs <- sort(unique(mouse_tma@meta.data$fov[!is.na(mouse_tma@meta.data$fov)]))
+  cat(sprintf("Available FOVs in dataset: %s\n\n", paste(available_fovs, collapse = ", ")))
+
+  # Validate target FOVs against those actually present
+  if (!is.null(user_target_fovs)) {
+    valid_fovs <- intersect(user_target_fovs, available_fovs)
+    if (length(valid_fovs) == 0) {
+      cat(sprintf("WARNING: Specified FOVs (%s) not found in this dataset.\n",
+                  paste(user_target_fovs, collapse = ", ")))
+      cat(sprintf("         Falling back to first 3 available FOVs: %s\n\n",
+                  paste(head(available_fovs, 3), collapse = ", ")))
+      target_fovs <- head(available_fovs, 3)
+    } else {
+      missing_fovs <- setdiff(user_target_fovs, available_fovs)
+      if (length(missing_fovs) > 0) {
+        cat(sprintf("NOTE: FOVs not found in dataset (skipped): %s\n\n",
+                    paste(missing_fovs, collapse = ", ")))
+      }
+      target_fovs <- valid_fovs
+    }
+  } else {
+    target_fovs <- available_fovs
+  }
+
+  cat(sprintf("Analyzing %d FOV(s): %s\n\n",
+              length(target_fovs), paste(target_fovs, collapse = ", ")))
+
+  # High-resolution spatial theme
+  hires_spatial_theme <- theme_classic(base_size = 14) +
+    theme(axis.text   = element_text(size = 12, color = "black"),
+          axis.title  = element_text(size = 13, face = "bold"),
+          plot.title  = element_text(size = 15, face = "bold", hjust = 0.5),
+          legend.title = element_text(size = 12, face = "bold"),
+          legend.text  = element_text(size = 11),
+          panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+          plot.margin  = margin(10, 10, 10, 10))
+
+  # Extract cell boundaries for target FOVs (skipped gracefully if images are not present)
+  cat("Extracting cell segmentation boundaries...\n")
+
+  fov_boundaries <- list()
+
+  for(img_name in names(mouse_tma@images)) {
+    # Get segmentation object
+    seg_obj <- mouse_tma@images[[img_name]]@boundaries[['segmentation']]
+
+    if(!is.null(seg_obj) && length(seg_obj) > 0) {
+      # Get cell IDs in this image
+      cell_ids <- names(seg_obj)
+      matching_cells <- cell_ids[cell_ids %in% rownames(mouse_tma@meta.data)]
+
+      if(length(matching_cells) > 0) {
+        # Check if this image contains FOV 6 or 7
+        fov_vals <- unique(mouse_tma@meta.data[matching_cells, 'fov'])
+
+        if(any(target_fovs %in% fov_vals)) {
+          cat(sprintf("  Found target FOV(s) in image: %s\n", img_name))
+
+          # Extract boundary coordinates
+          boundary_coords <- GetTissueCoordinates(seg_obj)
+
+          # Filter for cells in FOV 6 or 7
+          target_cells <- matching_cells[mouse_tma@meta.data[matching_cells, 'fov'] %in% target_fovs]
+          boundary_coords <- boundary_coords %>%
+            filter(cell %in% target_cells)
+
+          # Add FOV information
+          boundary_coords$fov <- mouse_tma@meta.data[boundary_coords$cell, 'fov']
+
+          # Convert from mm to FOV pixels using linear model
+          for(fov_val in target_fovs) {
+            fov_cells_subset <- target_cells[mouse_tma@meta.data[target_cells, 'fov'] == fov_val]
+
+            if(length(fov_cells_subset) > 0) {
+              # Get cell metadata for this FOV
+              cell_meta <- mouse_tma@meta.data[fov_cells_subset, ]
+
+              # Fit linear models to convert from slide_mm to FOV_px
+              # FOV_px = slope * slide_mm + intercept
+              lm_x <- lm(x_FOV_px ~ x_slide_mm, data = cell_meta)
+              lm_y <- lm(y_FOV_px ~ y_slide_mm, data = cell_meta)
+
+              # Apply transformation to boundary coordinates
+              fov_bound <- boundary_coords %>%
+                filter(fov == fov_val) %>%
+                mutate(x_px = predict(lm_x, newdata = data.frame(x_slide_mm = x)),
+                       y_px = predict(lm_y, newdata = data.frame(y_slide_mm = y)))
+
+              fov_boundaries[[as.character(fov_val)]] <- fov_bound
+
+              # Print conversion stats for verification
+              cat(sprintf("    FOV %d: x conversion (slope=%.1f, R²=%.3f), y conversion (slope=%.1f, R²=%.3f)\n",
+                         fov_val,
+                         coef(lm_x)[2], summary(lm_x)$r.squared,
+                         coef(lm_y)[2], summary(lm_y)$r.squared))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  cat(sprintf("  Extracted boundaries for %d FOVs\n\n", length(fov_boundaries)))
+
+  for(fov_id in target_fovs) {
+
+    if(!(fov_id %in% unique(mouse_tma@meta.data$fov))) {
+      cat(sprintf("⚠️  FOV %d not found in dataset\n", fov_id))
+      next
+    }
+
+    cat(sprintf("\n--- FOV %d ---\n", fov_id))
+
+    fov_cells <- mouse_tma@meta.data$fov == fov_id
+    fov_data <- mouse_tma@meta.data[fov_cells, ]
+    fov_sample <- unique(fov_data$sample)[1]
+    n_cells <- nrow(fov_data)
+
+    cat(sprintf("Sample: %s, Cells: %s\n", fov_sample,
+                format(n_cells, big.mark = ",")))
+
+    # Get boundary data for this FOV (NULL when images were stripped, e.g. by DietSeurat)
+    fov_boundary <- fov_boundaries[[as.character(fov_id)]]
+    use_boundaries <- !is.null(fov_boundary)
+
+    if (use_boundaries) {
+      cat("  Using cell polygon boundaries for visualization\n")
+    } else {
+      cat("  NOTE: No cell boundaries available - using centroid-based point visualization\n")
+    }
+
+    # 1. Cell type annotation overlay
+    cat("\n  Plotting cell type annotations...\n")
+
+    if (use_boundaries) {
+      cell_annotations <- data.frame(
+        cell = rownames(fov_data),
+        Final_Annotation = fov_data$Final_Annotation,
+        stringsAsFactors = FALSE
+      )
+      fov_boundary <- fov_boundary %>%
+        select(-any_of("Final_Annotation")) %>%
+        left_join(cell_annotations, by = "cell")
+
+      p_celltype <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+        geom_polygon(aes(fill = Final_Annotation), color = "black", linewidth = 0.2) +
+        hires_spatial_theme + coord_fixed() +
+        guides(fill = guide_legend(override.aes = list(size = 4))) +
+        labs(title = sprintf("FOV %d (Sample %s) - Cell Type Annotations", fov_id, fov_sample),
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)", fill = "Cell Type")
+    } else {
+      p_celltype <- ggplot(fov_data, aes(x = x_FOV_px, y = y_FOV_px)) +
+        geom_point(aes(color = Final_Annotation), size = 1.5, alpha = 0.8) +
+        hires_spatial_theme + coord_fixed() +
+        guides(color = guide_legend(override.aes = list(size = 4))) +
+        labs(title = sprintf("FOV %d (Sample %s) - Cell Type Annotations", fov_id, fov_sample),
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)", color = "Cell Type")
+    }
+    print(p_celltype)
+
+    # 2. Tumor vs Non-Tumor
+    cat("  Plotting tumor/non-tumor classification...\n")
+    # tumor_annotations defined globally in load-annotated-data chunk
+
+    fov_data$Cell_Category <- ifelse(
+      fov_data$Final_Annotation %in% tumor_annotations,
+      "Tumor", "Non-Tumor"
+    )
+    n_tumor <- sum(fov_data$Cell_Category == "Tumor")
+    pct_tumor <- round(100 * n_tumor / n_cells, 1)
+
+    if (use_boundaries) {
+      fov_boundary$Cell_Category <- ifelse(
+        fov_boundary$Final_Annotation %in% tumor_annotations, "Tumor", "Non-Tumor"
+      )
+      p_tumor <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+        geom_polygon(aes(fill = Cell_Category), color = "black", linewidth = 0.2) +
+        scale_fill_manual(values = c("Tumor" = "#E41A1C", "Non-Tumor" = "#377EB8")) +
+        hires_spatial_theme + coord_fixed() +
+        guides(fill = guide_legend(override.aes = list(size = 5))) +
+        labs(title = sprintf("FOV %d - Tumor: %d cells (%.1f%%)", fov_id, n_tumor, pct_tumor),
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)", fill = "Cell Category")
+    } else {
+      p_tumor <- ggplot(fov_data, aes(x = x_FOV_px, y = y_FOV_px)) +
+        geom_point(aes(color = Cell_Category), size = 1.5, alpha = 0.8) +
+        scale_color_manual(values = c("Tumor" = "#E41A1C", "Non-Tumor" = "#377EB8")) +
+        hires_spatial_theme + coord_fixed() +
+        guides(color = guide_legend(override.aes = list(size = 5))) +
+        labs(title = sprintf("FOV %d - Tumor: %d cells (%.1f%%)", fov_id, n_tumor, pct_tumor),
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)", color = "Cell Category")
+    }
+    print(p_tumor)
+
+    # 3. Transcript expression plots - grouped 3 per row
+    cat("  Creating transcript expression plots...\n")
+
+    expr_plots  <- list()
+    binary_plots <- list()
+
+    for(transcript in available_transcripts) {
+
+      expr_vals <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                           layer = "data")[transcript, fov_cells])
+      fov_data$expr <- expr_vals
+
+      pct_expressing <- round(100 * sum(expr_vals > 0) / length(expr_vals), 1)
+      mean_expr      <- round(mean(expr_vals), 2)
+      max_expr       <- round(max(expr_vals), 2)
+      marker_type    <- ifelse(transcript %in% c("Egfr", "Sox9", "Olig2", "Gfap"), "Type 1", "Type 2")
+
+      if (use_boundaries) {
+        expr_df <- data.frame(cell = rownames(fov_data), expr = fov_data$expr,
+                              stringsAsFactors = FALSE)
+        fov_boundary <- fov_boundary %>%
+          select(-any_of("expr")) %>%
+          left_join(expr_df, by = "cell")
+
+        p_transcript <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+          geom_polygon(aes(fill = expr), color = "black", linewidth = 0.2) +
+          scale_fill_viridis_c(option = "plasma", breaks = seq(0, max_expr, length.out = 5)) +
+          hires_spatial_theme + coord_fixed() +
+          labs(title = sprintf("FOV %d - %s (%s)", fov_id, transcript, marker_type),
+               subtitle = sprintf("%.1f%% expressing | Mean: %.2f | Max: %.2f",
+                                  pct_expressing, mean_expr, max_expr),
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", fill = "Expression")
+      } else {
+        p_transcript <- ggplot(fov_data, aes(x = x_FOV_px, y = y_FOV_px)) +
+          geom_point(aes(color = expr), size = 1.5, alpha = 0.85) +
+          scale_color_viridis_c(option = "plasma", breaks = seq(0, max_expr, length.out = 5)) +
+          hires_spatial_theme + coord_fixed() +
+          labs(title = sprintf("FOV %d - %s (%s)", fov_id, transcript, marker_type),
+               subtitle = sprintf("%.1f%% expressing | Mean: %.2f | Max: %.2f",
+                                  pct_expressing, mean_expr, max_expr),
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", color = "Expression")
+      }
+      expr_plots[[length(expr_plots) + 1]] <- p_transcript
+
+      fov_data$expressing <- ifelse(expr_vals > 0, "Expressing", "Non-expressing")
+
+      if (use_boundaries) {
+        expressing_df <- data.frame(cell = rownames(fov_data), expressing = fov_data$expressing,
+                                    stringsAsFactors = FALSE)
+        fov_boundary <- fov_boundary %>%
+          select(-any_of("expressing")) %>%
+          left_join(expressing_df, by = "cell")
+
+        p_binary <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+          geom_polygon(aes(fill = expressing), color = "black", linewidth = 0.2) +
+          scale_fill_manual(values = c("Expressing" = "#B2182B", "Non-expressing" = "grey85")) +
+          hires_spatial_theme + coord_fixed() +
+          guides(fill = guide_legend(override.aes = list(size = 4))) +
+          labs(title = sprintf("FOV %d - %s: Expressing vs Non-expressing", fov_id, transcript),
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", fill = NULL)
+      } else {
+        p_binary <- ggplot(fov_data, aes(x = x_FOV_px, y = y_FOV_px)) +
+          geom_point(aes(color = expressing), size = 1.5, alpha = 0.85) +
+          scale_color_manual(values = c("Expressing" = "#B2182B", "Non-expressing" = "grey85")) +
+          hires_spatial_theme + coord_fixed() +
+          guides(color = guide_legend(override.aes = list(size = 4))) +
+          labs(title = sprintf("FOV %d - %s: Expressing vs Non-expressing", fov_id, transcript),
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", color = NULL)
+      }
+      binary_plots[[length(binary_plots) + 1]] <- p_binary
+    }
+
+    cat(sprintf("  Printing %d expression gradient plots...\n", length(expr_plots)))
+    combined_expr <- wrap_plots(expr_plots, ncol = 3, guides = "collect") &
+      theme(legend.position = "bottom")
+    print(combined_expr)
+
+    cat(sprintf("  Printing %d binary expression plots...\n", length(binary_plots)))
+    combined_binary <- wrap_plots(binary_plots, ncol = 3, guides = "collect") &
+      theme(legend.position = "bottom")
+    print(combined_binary)
+
+    # 4. Multi-transcript overlay (Type 1 vs Type 2)
+    if(all(c("Egfr", "Erbb3") %in% available_transcripts)) {
+      cat("  Creating Type 1 vs Type 2 overlay...\n")
+
+      egfr_expr  <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                            layer = "data")["Egfr",  fov_cells])
+      erbb3_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                            layer = "data")["Erbb3", fov_cells])
+
+      fov_data$dominant_marker <- case_when(
+        egfr_expr > 0 & erbb3_expr == 0 ~ "Type 1 (Egfr+)",
+        erbb3_expr > 0 & egfr_expr == 0 ~ "Type 2 (Erbb3+)",
+        egfr_expr > 0 & erbb3_expr > 0  ~ "Co-expressing",
+        TRUE                             ~ "Neither"
+      )
+      marker_counts <- table(fov_data$dominant_marker)
+
+      marker_colors <- c("Type 1 (Egfr+)" = "#2E86AB", "Type 2 (Erbb3+)" = "#A23B72",
+                         "Co-expressing"  = "#E7B800", "Neither"          = "grey80")
+      overlay_title    <- sprintf("FOV %d - Type 1 vs Type 2 Marker Expression", fov_id)
+      overlay_subtitle <- sprintf("Type 1: %d | Type 2: %d | Co-expressing: %d | Neither: %d",
+                                  marker_counts["Type 1 (Egfr+)"], marker_counts["Type 2 (Erbb3+)"],
+                                  marker_counts["Co-expressing"],   marker_counts["Neither"])
+
+      if (use_boundaries) {
+        dominant_marker_df <- data.frame(cell = rownames(fov_data),
+                                         dominant_marker = fov_data$dominant_marker,
+                                         stringsAsFactors = FALSE)
+        fov_boundary <- fov_boundary %>%
+          select(-any_of("dominant_marker")) %>%
+          left_join(dominant_marker_df, by = "cell")
+
+        p_overlay <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+          geom_polygon(aes(fill = dominant_marker), color = "black", linewidth = 0.2) +
+          scale_fill_manual(values = marker_colors) +
+          hires_spatial_theme + coord_fixed() +
+          guides(fill = guide_legend(override.aes = list(size = 4))) +
+          labs(title = overlay_title, subtitle = overlay_subtitle,
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", fill = "Marker Expression")
+      } else {
+        p_overlay <- ggplot(fov_data, aes(x = x_FOV_px, y = y_FOV_px)) +
+          geom_point(aes(color = dominant_marker), size = 1.5, alpha = 0.85) +
+          scale_color_manual(values = marker_colors) +
+          hires_spatial_theme + coord_fixed() +
+          guides(color = guide_legend(override.aes = list(size = 4))) +
+          labs(title = overlay_title, subtitle = overlay_subtitle,
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)", color = "Marker Expression")
+      }
+      print(p_overlay)
+    }
+
+    cat("\n")
+  }
+
+  cat("✓ Focused FOV analysis complete\n")
+
+} else {
+  cat("⚠️  Spatial coordinates not available for focused FOV analysis\n")
+}
+```
+
+## Gene Expression from Analysis List
+
+```{r gene-list-expression, fig.width=22, fig.height=16}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Gene Expression Analysis from Gene List ===\n\n")
+
+  # Load gene list from Excel
+  library(readxl)
+  gene_file <- "Genes for analysis.xlsx"
+
+  if(file.exists(gene_file)) {
+    cat("Loading gene list from:", gene_file, "\n")
+
+    # Map human/general names to mouse gene names in dataset
+    gene_mapping <- list(
+      'Cytokine/Chemokine' = c(
+        'Cx3cl1', 'Egf', 'Vegfa', 'Lcn2', 'Csf1', 'Cxcl10', 'Cxcl2', 'Ccl5',
+        'Vcam1', 'Igfbp3', 'Cd93', 'Ccl2', 'Cd40', 'Gdf15', 'Igfbp5',
+        'Il1rn', 'Il7', 'Il10', 'Il15', 'Lif', 'Cxcl5', 'Tnfrsf1b'
+      ),
+      'Type 1 Tumor' = c('Egfr', 'Sox9'),
+      'Necrotic/Type 2' = c('Erbb3'),
+      'Neutrophils' = c('Mpo', 'Hmgb2'),
+      'Macrophages' = c('Ccr2', 'Cd163')
+    )
+
+    # Filter to available genes
+    available_genes <- rownames(mouse_tma)
+    all_genes_to_plot <- c()
+    gene_categories <- c()
+
+    for(category in names(gene_mapping)) {
+      genes_in_cat <- gene_mapping[[category]]
+      available_in_cat <- genes_in_cat[genes_in_cat %in% available_genes]
+
+      if(length(available_in_cat) > 0) {
+        all_genes_to_plot <- c(all_genes_to_plot, available_in_cat)
+        gene_categories <- c(gene_categories, rep(category, length(available_in_cat)))
+      }
+    }
+
+    cat(sprintf("Found %d genes available in dataset\n\n", length(all_genes_to_plot)))
+
+    # FOVs to analyze - reuse validated target_fovs from the section above
+    # (set user_target_fovs in the previous chunk to control which FOVs appear here)
+    if (!exists("target_fovs") || length(target_fovs) == 0) {
+      target_fovs <- head(sort(unique(mouse_tma@meta.data$fov[!is.na(mouse_tma@meta.data$fov)])), 3)
+      cat(sprintf("NOTE: Using default FOVs: %s\n\n", paste(target_fovs, collapse = ", ")))
+    }
+
+    # Extract transcript coordinates for target FOVs
+    cat("Extracting transcript coordinates...\n")
+    transcript_coords_list <- list()
+
+    for(img_name in names(mouse_tma@images)) {
+      # Check if this image contains target FOVs
+      seg_obj <- mouse_tma@images[[img_name]]@boundaries[['segmentation']]
+      cell_ids <- names(seg_obj)
+      matching_cells <- cell_ids[cell_ids %in% rownames(mouse_tma@meta.data)]
+
+      if(length(matching_cells) > 0) {
+        fov_vals <- unique(mouse_tma@meta.data[matching_cells, 'fov'])
+
+        if(any(target_fovs %in% fov_vals)) {
+          cat(sprintf("  Extracting from image: %s\n", img_name))
+
+          # Get molecule coordinates
+          mol_obj <- mouse_tma@images[[img_name]]@molecules[['molecules']]
+          mol_coords <- GetTissueCoordinates(mol_obj)
+
+          # Filter to genes of interest
+          mol_coords <- mol_coords %>%
+            filter(molecule %in% all_genes_to_plot)
+
+          # Convert coordinates for each FOV using linear models
+          for(fov_val in target_fovs[target_fovs %in% fov_vals]) {
+            fov_cells_subset <- matching_cells[mouse_tma@meta.data[matching_cells, 'fov'] == fov_val]
+
+            if(length(fov_cells_subset) > 0) {
+              # Get cell metadata for coordinate transformation
+              cell_meta <- mouse_tma@meta.data[fov_cells_subset, ]
+
+              # Fit linear models
+              lm_x <- lm(x_FOV_px ~ x_slide_mm, data = cell_meta)
+              lm_y <- lm(y_FOV_px ~ y_slide_mm, data = cell_meta)
+
+              # Get FOV boundaries in slide mm coordinates
+              fov_x_range <- range(cell_meta$x_slide_mm)
+              fov_y_range <- range(cell_meta$y_slide_mm)
+
+              # Filter molecules to this FOV (with small margin)
+              margin <- 0.1  # mm
+              fov_molecules <- mol_coords %>%
+                filter(x >= fov_x_range[1] - margin,
+                       x <= fov_x_range[2] + margin,
+                       y >= fov_y_range[1] - margin,
+                       y <= fov_y_range[2] + margin) %>%
+                mutate(fov = fov_val,
+                       x_px = predict(lm_x, newdata = data.frame(x_slide_mm = x)),
+                       y_px = predict(lm_y, newdata = data.frame(y_slide_mm = y)))
+
+              transcript_coords_list[[as.character(fov_val)]] <- fov_molecules
+
+              cat(sprintf("    FOV %d: %s transcripts\n", fov_val,
+                         format(nrow(fov_molecules), big.mark = ",")))
+            }
+          }
+        }
+      }
+    }
+
+    cat("\n")
+
+    for(fov_id in target_fovs) {
+      if(!(fov_id %in% unique(mouse_tma@meta.data$fov))) {
+        next
+      }
+
+      cat(sprintf("\n--- FOV %d ---\n", fov_id))
+
+      fov_cells <- mouse_tma@meta.data$fov == fov_id
+      fov_data <- mouse_tma@meta.data[fov_cells, ]
+      fov_sample <- unique(fov_data$sample)[1]
+
+      # Get boundary data
+      fov_boundary <- fov_boundaries[[as.character(fov_id)]]
+
+      # Get transcript coordinates for this FOV
+      fov_transcripts <- transcript_coords_list[[as.character(fov_id)]]
+
+      # Add cell annotations to boundary data using proper matching
+      cell_annotations <- fov_data[, 'Final_Annotation', drop = FALSE]
+      cell_annotations$cell <- rownames(fov_data)
+      fov_boundary <- fov_boundary %>%
+        select(-any_of("Final_Annotation")) %>%
+        left_join(cell_annotations, by = "cell")
+
+      # Compute display limits from cell boundaries so transcript dots
+      # outside the FOV do not distort the coordinate axes
+      fov_x_lim <- range(fov_boundary$x_px, na.rm = TRUE) + c(-50, 50)
+      fov_y_lim <- range(fov_boundary$y_px, na.rm = TRUE) + c(-50, 50)
+
+      # Plot genes by category
+      for(category in unique(gene_categories)) {
+        cat(sprintf("\n  Category: %s\n", category))
+
+        category_genes <- all_genes_to_plot[gene_categories == category]
+
+        # Create one combined plot per category showing all genes
+        cat(sprintf("    Plotting %d genes: %s\n", length(category_genes),
+                   paste(category_genes, collapse=", ")))
+
+        # Filter transcripts to category genes
+        category_transcripts <- fov_transcripts %>%
+          filter(molecule %in% category_genes)
+
+        # Create plot: cell types as background, transcripts as dots
+        if(nrow(category_transcripts) > 0) {
+          p <- ggplot() +
+            # Background: cell types
+            geom_polygon(data = fov_boundary,
+                        aes(x = x_px, y = y_px, group = cell, fill = Final_Annotation),
+                        color = "black", linewidth = 0.15, alpha = 0.7) +
+            # Foreground: individual transcripts
+            geom_point(data = category_transcripts,
+                      aes(x = x_px, y = y_px, color = molecule),
+                      size = 0.8, alpha = 0.7) +
+            hires_spatial_theme +
+            coord_fixed(xlim = fov_x_lim, ylim = fov_y_lim) +
+            labs(title = sprintf("FOV %d - %s", fov_id, category),
+                 subtitle = sprintf("%d genes | %s transcripts total",
+                                   length(category_genes),
+                                   format(nrow(category_transcripts), big.mark = ",")),
+                 x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+                 fill = "Cell Type", color = "Gene") +
+            guides(fill = guide_legend(override.aes = list(size = 3)),
+                   color = guide_legend(override.aes = list(size = 3)))
+
+          print(p)
+
+          # Also create individual plots for each gene (3 per row)
+          plot_list <- list()
+
+          for(gene in category_genes) {
+            # Get transcripts for this gene
+            gene_transcripts <- fov_transcripts %>%
+              filter(molecule == gene)
+
+            # Calculate statistics
+            expr_vals <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                                 layer = "data")[gene, fov_cells])
+            pct_expr <- round(100 * sum(expr_vals > 0) / length(expr_vals), 1)
+            n_transcripts <- nrow(gene_transcripts)
+
+            if(n_transcripts > 0) {
+              p_single <- ggplot() +
+                geom_polygon(data = fov_boundary,
+                            aes(x = x_px, y = y_px, group = cell, fill = Final_Annotation),
+                            color = "black", linewidth = 0.15, alpha = 0.6) +
+                geom_point(data = gene_transcripts,
+                          aes(x = x_px, y = y_px),
+                          color = "#E31A1C", size = 0.6, alpha = 0.8) +
+                hires_spatial_theme +
+                coord_fixed(xlim = fov_x_lim, ylim = fov_y_lim) +
+                labs(title = sprintf("%s", gene),
+                     subtitle = sprintf("%s transcripts | %.1f%% cells",
+                                       format(n_transcripts, big.mark = ","), pct_expr),
+                     x = NULL, y = NULL,
+                     fill = "Cell Type") +
+                theme(axis.text = element_text(size = 8),
+                      legend.position = "none")
+
+              plot_list[[length(plot_list) + 1]] <- p_single
+            }
+          }
+
+          # Print individual plots in groups of 3
+          if(length(plot_list) > 0) {
+            combined <- wrap_plots(plot_list, ncol = 3)
+            print(combined)
+          }
+
+        } else {
+          cat("    No expression detected for genes in this category\n")
+        }
+      }
+
+      cat("\n")
+    }
+
+    cat("✓ Gene expression analysis complete\n")
+
+  } else {
+    cat("⚠️  Gene list file not found:", gene_file, "\n")
+  }
+
+} else {
+  cat("⚠️  Spatial coordinates not available\n")
+}
+```
+
+## Type 1 vs Type 2 Tumor Microenvironment
+
+```{r tumor-microenvironment, fig.width=22, fig.height=18}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Tumor Microenvironment Analysis ===\n\n")
+  cat("Based on Type 1 (invasive, EGFR+/SOX9+) vs Type 2 (necrotic, HER3+) tumor classification\n\n")
+
+  # FOVs to analyze
+  target_fovs <- c(6, 7)
+
+  for(fov_id in target_fovs) {
+    if(!(fov_id %in% unique(mouse_tma@meta.data$fov))) {
+      next
+    }
+
+    cat(sprintf("\n--- FOV %d ---\n", fov_id))
+
+    fov_cells <- mouse_tma@meta.data$fov == fov_id
+    fov_data <- mouse_tma@meta.data[fov_cells, ]
+    fov_boundary <- fov_boundaries[[as.character(fov_id)]]
+
+    # Add cell annotations using proper matching
+    cell_annotations <- data.frame(
+      cell = rownames(fov_data),
+      Final_Annotation = fov_data$Final_Annotation,
+      stringsAsFactors = FALSE
+    )
+    fov_boundary <- fov_boundary %>%
+      select(-any_of("Final_Annotation")) %>%
+      left_join(cell_annotations, by = "cell")
+
+    # Get transcript coordinates for this FOV
+    fov_transcripts <- transcript_coords_list[[as.character(fov_id)]]
+
+    # 1. Type 1 vs Type 2 tumor classification
+    cat("\n  Classifying tumor cells by Type 1/Type 2 markers...\n")
+
+    # tumor_annotations defined globally in load-annotated-data chunk
+
+    # Get marker expression for tumor cells
+    tumor_cells_idx <- which(fov_data$Final_Annotation %in% tumor_annotations)
+
+    if(length(tumor_cells_idx) > 0) {
+      # Get Type 1 markers (Egfr, Sox9)
+      egfr_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                           layer = "data")["Egfr", fov_cells])
+      sox9_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                           layer = "data")["Sox9", fov_cells])
+
+      # Get Type 2 marker (Erbb3)
+      erbb3_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                            layer = "data")["Erbb3", fov_cells])
+
+      # Classify tumor cells
+      fov_data$Tumor_Type <- NA
+      fov_data$Tumor_Type[tumor_cells_idx] <- case_when(
+        (egfr_expr[tumor_cells_idx] > 0 | sox9_expr[tumor_cells_idx] > 0) &
+         erbb3_expr[tumor_cells_idx] == 0 ~ "Type 1 (EGFR+/SOX9+)",
+        erbb3_expr[tumor_cells_idx] > 0 &
+         egfr_expr[tumor_cells_idx] == 0 &
+         sox9_expr[tumor_cells_idx] == 0 ~ "Type 2 (HER3+)",
+        (egfr_expr[tumor_cells_idx] > 0 | sox9_expr[tumor_cells_idx] > 0) &
+         erbb3_expr[tumor_cells_idx] > 0 ~ "Mixed",
+        TRUE ~ "Unclassified"
+      )
+
+      # Add to boundary data using proper matching
+      tumor_type_df <- data.frame(
+        cell = rownames(fov_data),
+        Tumor_Type = fov_data$Tumor_Type,
+        stringsAsFactors = FALSE
+      )
+      fov_boundary <- fov_boundary %>%
+        select(-any_of("Tumor_Type")) %>%
+        left_join(tumor_type_df, by = "cell")
+
+      # Plot tumor type classification
+      p_tumor_type <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+        geom_polygon(aes(fill = Tumor_Type), color = "black", linewidth = 0.15) +
+        scale_fill_manual(values = c("Type 1 (EGFR+/SOX9+)" = "#2E86AB",
+                                      "Type 2 (HER3+)" = "#E31A1C",
+                                      "Mixed" = "#E7B800",
+                                      "Unclassified" = "grey60"),
+                         na.value = "grey90") +
+        hires_spatial_theme +
+        coord_fixed() +
+        labs(title = sprintf("FOV %d - Tumor Type Classification", fov_id),
+             subtitle = "Type 1: EGFR+/SOX9+ | Type 2: HER3+",
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+             fill = "Tumor Type")
+
+      print(p_tumor_type)
+
+      # Print statistics
+      tumor_type_counts <- table(fov_data$Tumor_Type[tumor_cells_idx], useNA = "always")
+      cat(sprintf("\n  Tumor cell classification:\n"))
+      for(type in names(tumor_type_counts)) {
+        cat(sprintf("    %s: %d cells (%.1f%%)\n",
+                   ifelse(is.na(type), "Non-tumor", type),
+                   tumor_type_counts[type],
+                   100 * tumor_type_counts[type] / length(tumor_cells_idx)))
+      }
+    }
+
+    # 2. Immune cell marker expression
+    cat("\n  Analyzing immune cell markers...\n")
+
+    # Neutrophil markers: Mpo
+    # Macrophage markers: Ccr2, Cd163
+    immune_markers <- c("Mpo", "Ccr2", "Cd163")
+    available_immune <- immune_markers[immune_markers %in% rownames(mouse_tma)]
+
+    if(length(available_immune) > 0) {
+      immune_transcripts <- fov_transcripts %>%
+        filter(molecule %in% available_immune)
+
+      if(nrow(immune_transcripts) > 0) {
+        p_immune <- ggplot() +
+          geom_polygon(data = fov_boundary,
+                      aes(x = x_px, y = y_px, group = cell, fill = Final_Annotation),
+                      color = "black", linewidth = 0.15, alpha = 0.6) +
+          geom_point(data = immune_transcripts,
+                    aes(x = x_px, y = y_px, color = molecule),
+                    size = 1.2, alpha = 0.9) +
+          scale_color_manual(values = c("Mpo" = "#FF6B6B",
+                                        "Ccr2" = "#4ECDC4",
+                                        "Cd163" = "#95E1D3"),
+                            name = "Immune Marker") +
+          hires_spatial_theme +
+          coord_fixed() +
+          labs(title = sprintf("FOV %d - Immune Cell Markers", fov_id),
+               subtitle = "Neutrophils: Mpo | Macrophages: Ccr2, Cd163",
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+               fill = "Cell Type")
+
+        print(p_immune)
+
+        # Print transcript counts
+        cat(sprintf("\n  Immune marker transcripts:\n"))
+        for(marker in available_immune) {
+          n_trans <- sum(immune_transcripts$molecule == marker)
+          cat(sprintf("    %s: %s transcripts\n", marker,
+                     format(n_trans, big.mark = ",")))
+        }
+      }
+    }
+
+    # 3. Chemokine expression (Type 2 tumor-associated)
+    cat("\n  Analyzing Type 2-associated chemokines...\n")
+
+    # Type 2 chemokines that recruit neutrophils and macrophages
+    type2_chemokines <- c("Csf1", "Cxcl2", "Ccl5", "Cxcl10")
+    available_chemokines <- type2_chemokines[type2_chemokines %in% rownames(mouse_tma)]
+
+    if(length(available_chemokines) > 0) {
+      chemokine_transcripts <- fov_transcripts %>%
+        filter(molecule %in% available_chemokines)
+
+      if(nrow(chemokine_transcripts) > 0) {
+        p_chemokines <- ggplot() +
+          geom_polygon(data = fov_boundary,
+                      aes(x = x_px, y = y_px, group = cell, fill = Tumor_Type),
+                      color = "black", linewidth = 0.15, alpha = 0.6) +
+          geom_point(data = chemokine_transcripts,
+                    aes(x = x_px, y = y_px, color = molecule),
+                    size = 1.0, alpha = 0.8) +
+          scale_fill_manual(values = c("Type 1 (EGFR+/SOX9+)" = "#2E86AB",
+                                       "Type 2 (HER3+)" = "#E31A1C",
+                                       "Mixed" = "#E7B800"),
+                           na.value = "grey90") +
+          hires_spatial_theme +
+          coord_fixed() +
+          labs(title = sprintf("FOV %d - Type 2-Associated Chemokines", fov_id),
+               subtitle = "M-CSF (Csf1), CXCL2, CCL5, CXCL10 - recruit neutrophils/macrophages",
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+               fill = "Tumor Type",
+               color = "Chemokine")
+
+        print(p_chemokines)
+
+        cat(sprintf("\n  Type 2 chemokine transcripts:\n"))
+        for(chemo in available_chemokines) {
+          n_trans <- sum(chemokine_transcripts$molecule == chemo)
+          cat(sprintf("    %s: %s transcripts\n", chemo,
+                     format(n_trans, big.mark = ",")))
+        }
+      }
+    }
+
+    # 4. Type 1 tumor-promoting factors
+    cat("\n  Analyzing Type 1-associated factors...\n")
+
+    type1_factors <- c("Egf", "Vegfa", "Cx3cl1", "Lcn2")
+    available_type1 <- type1_factors[type1_factors %in% rownames(mouse_tma)]
+
+    if(length(available_type1) > 0) {
+      type1_transcripts <- fov_transcripts %>%
+        filter(molecule %in% available_type1)
+
+      if(nrow(type1_transcripts) > 0) {
+        p_type1_factors <- ggplot() +
+          geom_polygon(data = fov_boundary,
+                      aes(x = x_px, y = y_px, group = cell, fill = Tumor_Type),
+                      color = "black", linewidth = 0.15, alpha = 0.6) +
+          geom_point(data = type1_transcripts,
+                    aes(x = x_px, y = y_px, color = molecule),
+                    size = 1.0, alpha = 0.8) +
+          scale_fill_manual(values = c("Type 1 (EGFR+/SOX9+)" = "#2E86AB",
+                                       "Type 2 (HER3+)" = "#E31A1C",
+                                       "Mixed" = "#E7B800"),
+                           na.value = "grey90") +
+          hires_spatial_theme +
+          coord_fixed() +
+          labs(title = sprintf("FOV %d - Type 1-Associated Factors", fov_id),
+               subtitle = "EGF, VEGF, CX3CL1, NGAL (Lcn2)",
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+               fill = "Tumor Type",
+               color = "Factor")
+
+        print(p_type1_factors)
+      }
+    }
+
+    cat("\n")
+  }
+
+  cat("✓ Tumor microenvironment analysis complete\n")
+
+} else {
+  cat("⚠️  Spatial coordinates not available\n")
+}
+```
+
+## Tumor-Immune Cell Spatial Relationships
+
+```{r tumor-immune-interactions, fig.width=22, fig.height=20}
+if(all(c("x_FOV_px", "y_FOV_px", "fov") %in% colnames(mouse_tma@meta.data))) {
+
+  cat("\n=== Tumor-Immune Cell Spatial Relationships ===\n\n")
+
+  target_fovs <- c(6, 7)
+
+  for(fov_id in target_fovs) {
+    if(!(fov_id %in% unique(mouse_tma@meta.data$fov))) {
+      next
+    }
+
+    cat(sprintf("\n--- FOV %d ---\n", fov_id))
+
+    fov_cells <- mouse_tma@meta.data$fov == fov_id
+    fov_data <- mouse_tma@meta.data[fov_cells, ]
+    fov_boundary <- fov_boundaries[[as.character(fov_id)]]
+    fov_transcripts <- transcript_coords_list[[as.character(fov_id)]]
+
+    # Add cell annotations using proper matching
+    cell_info <- data.frame(
+      cell = rownames(fov_data),
+      Final_Annotation = fov_data$Final_Annotation,
+      stringsAsFactors = FALSE
+    )
+    fov_boundary <- fov_boundary %>%
+      select(-any_of("Final_Annotation")) %>%
+      left_join(cell_info, by = "cell")
+
+    # Define cell categories using Final_Annotation keywords
+    # tumor_annotations defined globally in load-annotated-data chunk
+    all_final_annots <- unique(na.omit(mouse_tma@meta.data$Final_Annotation))
+    immune_annotations <- all_final_annots[grepl("microglia|macrophage|neutrophil|T cell|immune",
+                                                   all_final_annots, ignore.case = TRUE)]
+
+    # Categorize cells
+    fov_data$Cell_Category <- case_when(
+      fov_data$Final_Annotation %in% tumor_annotations ~ "Tumor",
+      fov_data$Final_Annotation %in% immune_annotations ~ "Immune",
+      TRUE ~ "Other"
+    )
+
+    # Add Cell_Category to boundary data using proper matching
+    cell_category_df <- data.frame(
+      cell = rownames(fov_data),
+      Cell_Category = fov_data$Cell_Category,
+      stringsAsFactors = FALSE
+    )
+    fov_boundary <- fov_boundary %>%
+      select(-any_of("Cell_Category")) %>%
+      left_join(cell_category_df, by = "cell")
+
+    # 1. Overall tumor-immune landscape
+    cat("\n  Creating tumor-immune landscape...\n")
+
+    p_landscape <- ggplot(fov_boundary, aes(x = x_px, y = y_px, group = cell)) +
+      geom_polygon(aes(fill = Cell_Category), color = "black", linewidth = 0.15) +
+      scale_fill_manual(values = c("Tumor" = "#E74C3C",
+                                    "Immune" = "#3498DB",
+                                    "Other" = "grey80"),
+                       name = "Cell Category") +
+      hires_spatial_theme +
+      coord_fixed() +
+      labs(title = sprintf("FOV %d - Tumor-Immune Cell Landscape", fov_id),
+           subtitle = sprintf("Tumor: %d cells | Immune: %d cells",
+                             sum(fov_data$Cell_Category == "Tumor"),
+                             sum(fov_data$Cell_Category == "Immune")),
+           x = "X coordinate (pixels)", y = "Y coordinate (pixels)")
+
+    print(p_landscape)
+
+    # 2. Tumor type with immune cell locations
+    cat("\n  Mapping immune cell infiltration by tumor type...\n")
+
+    # Get tumor type classification
+    egfr_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                         layer = "data")["Egfr", fov_cells])
+    sox9_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                         layer = "data")["Sox9", fov_cells])
+    erbb3_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                          layer = "data")["Erbb3", fov_cells])
+
+    tumor_cells_idx <- which(fov_data$Final_Annotation %in% tumor_annotations)
+
+    fov_data$Tumor_Type <- NA
+    if(length(tumor_cells_idx) > 0) {
+      fov_data$Tumor_Type[tumor_cells_idx] <- case_when(
+        (egfr_expr[tumor_cells_idx] > 0 | sox9_expr[tumor_cells_idx] > 0) &
+         erbb3_expr[tumor_cells_idx] == 0 ~ "Type 1",
+        erbb3_expr[tumor_cells_idx] > 0 ~ "Type 2",
+        TRUE ~ "Unclassified"
+      )
+    }
+
+    # Add Tumor_Type to boundary data using proper matching
+    tumor_type_df <- data.frame(
+      cell = rownames(fov_data),
+      Tumor_Type = fov_data$Tumor_Type,
+      stringsAsFactors = FALSE
+    )
+    fov_boundary <- fov_boundary %>%
+      select(-any_of("Tumor_Type")) %>%
+      left_join(tumor_type_df, by = "cell")
+
+    # Get immune cell centers
+    immune_cells <- fov_data[fov_data$Cell_Category == "Immune", ]
+
+    if(nrow(immune_cells) > 0) {
+      p_tumor_immune <- ggplot() +
+        geom_polygon(data = fov_boundary,
+                    aes(x = x_px, y = y_px, group = cell, fill = Tumor_Type),
+                    color = "black", linewidth = 0.15) +
+        geom_point(data = immune_cells,
+                  aes(x = x_FOV_px, y = y_FOV_px),
+                  color = "#00D9FF", size = 2.5, shape = 17, alpha = 0.8) +
+        scale_fill_manual(values = c("Type 1" = "#2E86AB",
+                                     "Type 2" = "#E31A1C",
+                                     "Unclassified" = "grey70"),
+                         na.value = "grey90") +
+        hires_spatial_theme +
+        coord_fixed() +
+        labs(title = sprintf("FOV %d - Immune Cell Infiltration", fov_id),
+             subtitle = sprintf("Immune cells (triangles): %d | Type 1 tumor: %d | Type 2 tumor: %d",
+                               nrow(immune_cells),
+                               sum(fov_data$Tumor_Type == "Type 1", na.rm = TRUE),
+                               sum(fov_data$Tumor_Type == "Type 2", na.rm = TRUE)),
+             x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+             fill = "Tumor Type")
+
+      print(p_tumor_immune)
+
+      cat(sprintf("\n  Immune cell distribution:\n"))
+      cat(sprintf("    Total immune cells: %d\n", nrow(immune_cells)))
+      cat(sprintf("    Immune/Tumor ratio: %.2f\n",
+                 nrow(immune_cells) / length(tumor_cells_idx)))
+    }
+
+    # 3. Chemokine gradients with immune cell locations
+    cat("\n  Analyzing chemokine expression patterns...\n")
+
+    # Type 2-associated chemokines
+    chemo_genes <- c("Csf1", "Cxcl2", "Ccl5")
+    available_chemo <- chemo_genes[chemo_genes %in% rownames(mouse_tma)]
+
+    if(length(available_chemo) > 0) {
+      for(chemo in available_chemo) {
+        chemo_expr <- as.numeric(GetAssayData(mouse_tma, assay = "RNA",
+                                              layer = "data")[chemo, fov_cells])
+
+        fov_data$chemo_expr <- chemo_expr
+
+        # Add chemokine expression to boundary data using proper matching
+        chemo_expr_df <- data.frame(
+          cell = rownames(fov_data),
+          chemo_expr = fov_data$chemo_expr,
+          stringsAsFactors = FALSE
+        )
+        fov_boundary <- fov_boundary %>%
+          select(-any_of("chemo_expr")) %>%
+          left_join(chemo_expr_df, by = "cell")
+
+        # Get expressing cells
+        expressing_cells <- fov_data[chemo_expr > 0, ]
+
+        if(nrow(expressing_cells) > 0) {
+          p_chemo_immune <- ggplot() +
+            geom_polygon(data = fov_boundary,
+                        aes(x = x_px, y = y_px, group = cell, fill = chemo_expr),
+                        color = "black", linewidth = 0.15) +
+            geom_point(data = immune_cells,
+                      aes(x = x_FOV_px, y = y_FOV_px),
+                      color = "white", size = 2, shape = 17, alpha = 0.9) +
+            scale_fill_viridis_c(option = "magma") +
+            hires_spatial_theme +
+            coord_fixed() +
+            labs(title = sprintf("FOV %d - %s Expression with Immune Infiltration", fov_id, chemo),
+                 subtitle = sprintf("%d cells expressing | %d immune cells (white triangles)",
+                                   nrow(expressing_cells), nrow(immune_cells)),
+                 x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+                 fill = sprintf("%s\nExpression", chemo))
+
+          print(p_chemo_immune)
+        }
+      }
+    }
+
+    # 4. Neutrophil markers (MPO) and macrophage markers (CCR2, CD163) spatial distribution
+    cat("\n  Visualizing neutrophil and macrophage marker distribution...\n")
+
+    net_markers <- c("Mpo", "Ccr2", "Cd163", "Hmgb2")
+    available_net <- net_markers[net_markers %in% rownames(mouse_tma)]
+
+    if(length(available_net) > 0) {
+      net_transcripts <- fov_transcripts %>%
+        filter(molecule %in% available_net) %>%
+        mutate(marker_type = case_when(
+          molecule == "Mpo" ~ "Neutrophil (MPO)",
+          molecule %in% c("Ccr2", "Cd163") ~ "Macrophage",
+          molecule == "Hmgb2" ~ "HMGB (NET-associated)"
+        ))
+
+      if(nrow(net_transcripts) > 0) {
+        p_net_markers <- ggplot() +
+          geom_polygon(data = fov_boundary,
+                      aes(x = x_px, y = y_px, group = cell, fill = Tumor_Type),
+                      color = "black", linewidth = 0.15, alpha = 0.5) +
+          geom_point(data = net_transcripts,
+                    aes(x = x_px, y = y_px, color = molecule),
+                    size = 1.2, alpha = 0.9) +
+          scale_fill_manual(values = c("Type 1" = "#2E86AB",
+                                       "Type 2" = "#E31A1C"),
+                           na.value = "grey85") +
+          scale_color_manual(values = c("Mpo" = "#FF6B6B",
+                                        "Ccr2" = "#4ECDC4",
+                                        "Cd163" = "#95E1D3",
+                                        "Hmgb2" = "#FFA07A"),
+                            name = "Marker") +
+          hires_spatial_theme +
+          coord_fixed() +
+          labs(title = sprintf("FOV %d - Neutrophil & Macrophage Markers (NETosis)", fov_id),
+               subtitle = "MPO: Neutrophil | CCR2, CD163: Macrophage | HMGB2: NET-associated",
+               x = "X coordinate (pixels)", y = "Y coordinate (pixels)",
+               fill = "Tumor Type")
+
+        print(p_net_markers)
+
+        cat(sprintf("\n  NET-associated marker transcripts:\n"))
+        for(marker in available_net) {
+          n_trans <- sum(net_transcripts$molecule == marker)
+          cat(sprintf("    %s: %s transcripts\n", marker,
+                     format(n_trans, big.mark = ",")))
+        }
+      }
+    }
+
+    # 5. Cell type composition around tumor types
+    cat("\n  Analyzing cell type composition...\n")
+
+    # Calculate proportions
+    cell_comp <- fov_data %>%
+      filter(!is.na(Tumor_Type)) %>%
+      group_by(Tumor_Type) %>%
+      summarise(
+        n_cells = n(),
+        .groups = "drop"
+      )
+
+    # Get immune cell proximity to tumor types
+    if(nrow(immune_cells) > 0 && sum(!is.na(fov_data$Tumor_Type)) > 0) {
+      cat(sprintf("\n  Cell type composition:\n"))
+      cat(sprintf("    Type 1 tumors: %d cells\n",
+                 sum(fov_data$Tumor_Type == "Type 1", na.rm = TRUE)))
+      cat(sprintf("    Type 2 tumors: %d cells\n",
+                 sum(fov_data$Tumor_Type == "Type 2", na.rm = TRUE)))
+      cat(sprintf("    Immune cells: %d cells\n", nrow(immune_cells)))
+      cat(sprintf("    Immune infiltration ratio: %.2f%%\n",
+                 100 * nrow(immune_cells) / nrow(fov_data)))
+    }
+
+    cat("\n")
+  }
+
+  cat("✓ Tumor-immune spatial relationship analysis complete\n")
+
+} else {
+  cat("⚠️  Spatial coordinates not available\n")
+}
+```
+
+## Summary of Type I vs Type II Tumor Characteristics
+
+```{r tumor-type-summary}
+cat("\n=== Summary: Type I vs Type II Tumor Microenvironment ===\n\n")
+
+cat("Based on ASCL1 necrosis manuscript concepts:\n\n")
+
+cat("TYPE 1 TUMORS (Invasive, Non-Necrotic):\n")
+cat("  Molecular Features:\n")
+cat("    • High EGFR expression (Type 1 marker)\n")
+cat("    • High SOX9 expression (Type 1 marker)\n")
+cat("    • High Olig2, GFAP (Type 1 markers)\n")
+cat("    • Low/absent HER3 (Erbb3)\n")
+cat("  Secreted Factors:\n")
+cat("    • EGF, VEGF (tumor-promoting)\n")
+cat("    • CX3CL1, NGAL (Lcn2)\n")
+cat("  Microenvironment:\n")
+cat("    • Lower immune cell infiltration\n")
+cat("    • Invasive growth pattern\n")
+cat("    • Better prognosis\n\n")
+
+cat("TYPE 2 TUMORS (Necrotic):\n")
+cat("  Molecular Features:\n")
+cat("    • High HER3 (Erbb3) expression\n")
+cat("    • Lower EGFR, SOX9\n")
+cat("    • Higher necrotic area (~45% vs ~5%)\n")
+cat("  Secreted Chemokines:\n")
+cat("    • M-CSF (Csf1) - recruits macrophages\n")
+cat("    • CXCL2, CCL5 - recruit neutrophils\n")
+cat("    • CXCL10, SDGF - chemoattractants\n")
+cat("  Microenvironment:\n")
+cat("    • High neutrophil infiltration (MPO+)\n")
+cat("    • High macrophage infiltration (CCR2+, CD163+)\n")
+cat("    • NETosis formation (MPO, CitH3)\n")
+cat("    • Vascular occlusion\n")
+cat("    • Worse prognosis\n\n")
+
+cat("KEY FINDINGS FROM SPATIAL ANALYSIS:\n")
+cat("  • Spatial distribution of Type 1 vs Type 2 markers\n")
+cat("  • Immune cell infiltration patterns\n")
+cat("  • Chemokine expression and immune cell recruitment\n")
+cat("  • Transcript-level resolution of tumor-immune interactions\n")
+cat("  • Cell segmentation showing tumor heterogeneity\n\n")
+
+cat("BIOLOGICAL SIGNIFICANCE:\n")
+cat("  • Type 2 tumors secrete chemokines that recruit immune cells\n")
+cat("  • Recruited neutrophils form NETs (neutrophil extracellular traps)\n")
+cat("  • NETs cause vascular occlusion leading to necrosis\n")
+cat("  • This creates a self-reinforcing cycle:\n")
+cat("      Necrosis → Chemokines → Immune infiltration → NETosis → More necrosis\n")
+cat("  • Understanding this mechanism may reveal therapeutic targets\n\n")
+```
+
+# Spatial Statistics
+
+## Nearest Neighbor Analysis
+
+```{r spatial-nearest-neighbor}
+cat("\n=== Spatial Nearest Neighbor Analysis ===\n\n")
+cat("This section will analyze cell-cell spatial relationships using\n")
+cat("nearest neighbor distances and clustering indices.\n\n")
+cat("⚠️  Implementation pending - requires spatstat package setup\n")
+```
+
+## Spatial Autocorrelation
+
+```{r spatial-autocorrelation}
+cat("\n=== Spatial Autocorrelation Analysis ===\n\n")
+cat("This section will test for spatial clustering of cell types\n")
+cat("and marker expression using Moran's I and related metrics.\n\n")
+cat("⚠️  Implementation pending - requires spdep package setup\n")
+```
+
+# Summary
+
+```{r summary}
+cat("\n=== Spatial Analysis Summary ===\n\n")
+
+cat("Dataset:", ifelse(use_rePDOX, "rePDOX (Samples 1-7)", "noPDOX (Samples 2, 3, 5)"), "\n")
+cat(sprintf("Total cells: %s\n", format(ncol(mouse_tma), big.mark = ",")))
+cat(sprintf("Annotated cell types: %d\n",
+            length(unique(mouse_tma@meta.data$Final_Annotation))))
+
+if("fov" %in% colnames(mouse_tma@meta.data)) {
+  cat(sprintf("FOVs analyzed: %d\n", length(unique(mouse_tma@meta.data$fov))))
+}
+
+if("Cell_Category" %in% colnames(mouse_tma@meta.data)) {
+  tumor_pct <- round(100 * sum(mouse_tma@meta.data$Cell_Category == "Tumor") /
+                     ncol(mouse_tma), 1)
+  cat(sprintf("Tumor cells: %.1f%%\n", tumor_pct))
+}
+
+cat("\n✓ Spatial analysis complete\n")
+```
+
+# Session Information
+
+```{r session-info}
+sessionInfo()
+```

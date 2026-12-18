@@ -1,0 +1,4844 @@
+---
+title: "Mouse Brain TMA: Type 1/Type 2 Marker Analysis (Final Annotation)"
+author: |
+  |
+  | Investigator: Drs. Hatim Sabaawy and Sharon Pine
+  | Biostatistician: Yonghua Zhuang
+  |
+  | Report generated: `r format(Sys.Date(), '%m/%d/%Y')`
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    number_sections: true
+    fig_width: 12
+    fig_height: 10
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 12,
+  fig.height = 10,
+  dpi = 300,
+  cache = FALSE
+)
+```
+
+<script>
+$(document).ready(function() {
+  $("p img, div.figure img, div img").each(function() {
+    var src = $(this).attr("src");
+    if (src && !$(this).parent().is("a")) {
+      $(this).css("cursor", "zoom-in");
+      $(this).attr("title", "Click to open in new tab");
+      $(this).wrap('<a href="' + src + '" target="_blank"></a>');
+    }
+  });
+});
+</script>
+
+# Analysis Overview
+
+This analysis focuses on **Type 1 and Type 2 marker expression** in mouse brain samples based on the Wang et al. (2020) study on cell lineage-based stratification for glioblastoma.
+
+**Markers**:
+- **Type 1 markers**: Egfr (EGFR), Sox9 - neural stem cell (NSC) lineage
+- **Type 2 markers**: Erbb3 (ERBB3) - oligodendrocyte lineage cell (OLC)
+
+**Note**: Sox10 is not available in this dataset and has been excluded from analysis.
+
+# Data Loading
+
+## Load Required Libraries
+
+```{r load-libraries}
+# Load required libraries
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(pheatmap)
+library(patchwork)
+library(viridis)
+library(DT)
+
+cat("✓ All required packages loaded successfully\n")
+
+# Null-coalescing operator (used in LLM annotation chunk)
+`%||%` <- function(x, y) if(!is.null(x) && length(x) > 0) x else y
+
+# Set options
+options(scipen = 999)
+options(Seurat.object.assay.version = "v5")
+
+# Shared expression color scale: light grey → orange → red
+expr_scale <- scale_color_gradientn(
+  colours = c("#D3D3D3", "#FDAE61", "#F46D43", "#D73027", "#A50026"),
+  name = "Expression"
+)
+```
+
+## Load Preprocessed Seurat Object
+
+```{r load-data}
+# Load the preprocessed brain object
+cat("Loading preprocessed Mouse TMA brain object...\n")
+
+# Option 1: Load rePDOX object (samples 1-7)
+seurat_path_rePDOX <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Hatim_mouse_TMA_CosMx2_09_10_2025_13_48_10_635/saved_objs_Yong/mouse_TMA_brain_121025.rds"
+
+# Option 2: Load noPDOX object (samples 2, 3, 5)
+seurat_path_noPDOX <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Hatim_mouse_TMA_CosMx2_09_10_2025_13_48_10_635/saved_objs_Yong/mouse_TMA_brain_noPDX.rds"
+
+# Choose which object to load (change this as needed)
+use_rePDOX <- FALSE  # Set to FALSE to use noPDOX object (samples 2, 3, 5)
+
+if(use_rePDOX) {
+  seurat_path <- seurat_path_rePDOX
+  analysis_type <- "rePDOX (Samples 1-7)"
+} else {
+  seurat_path <- seurat_path_noPDOX
+  analysis_type <- "noPDOX (Samples 2, 3, 5)"
+}
+
+if(file.exists(seurat_path)) {
+  mouse_tma <- readRDS(seurat_path)
+  cat("✓ Loaded brain object:", analysis_type, "\n")
+  cat("  - Cells:", format(ncol(mouse_tma), big.mark = ","), "\n")
+  cat("  - Features:", format(nrow(mouse_tma), big.mark = ","), "\n")
+  cat("  - Assays:", paste(names(mouse_tma@assays), collapse = ", "), "\n")
+} else {
+  stop("❌ Object not found at:", seurat_path)
+}
+
+# Set RNA assay as default for marker visualization
+DefaultAssay(mouse_tma) <- "RNA"
+
+# Shift seurat_clusters to 1-based numbering (0 → 1, 1 → 2, ...)
+if("seurat_clusters" %in% colnames(mouse_tma@meta.data)) {
+  mouse_tma$seurat_clusters <- factor(
+    as.numeric(as.character(mouse_tma$seurat_clusters)) + 1
+  )
+  cat("✓ Cluster numbering shifted to 1-based\n")
+}
+
+# Display available samples
+cat("\nAvailable samples:\n")
+if("sample" %in% colnames(mouse_tma@meta.data)) {
+  print(sort(unique(mouse_tma@meta.data$sample[!is.na(mouse_tma@meta.data$sample)])))
+} else {
+  cat("⚠️  Warning: 'sample' column not found in metadata\n")
+}
+```
+
+## Brain Sample Distribution
+
+```{r brain-sample-distribution, results='asis'}
+# Check which metadata columns are available
+metadata_cols <- colnames(mouse_tma@meta.data)
+required_cols <- c("sample", "organ", "histological_diagnosis", "type", "sample_base")
+
+if(all(required_cols %in% metadata_cols)) {
+
+  # Check if physical_tag column exists
+  has_physical_tag <- "physical_tag" %in% metadata_cols
+
+  # Generate sample summary table
+  if(has_physical_tag) {
+    sample_info <- mouse_tma@meta.data %>%
+      filter(!is.na(sample)) %>%
+      group_by(sample, sample_base, physical_tag, organ, histological_diagnosis, type) %>%
+      summarise(
+        n_cells = n(),
+        mean_nFeature = round(mean(nFeature_RNA, na.rm = TRUE), 1),
+        mean_nCount = round(mean(nCount_RNA, na.rm = TRUE), 1),
+        .groups = "drop"
+      ) %>%
+      arrange(sample)
+  } else {
+    sample_info <- mouse_tma@meta.data %>%
+      filter(!is.na(sample)) %>%
+      group_by(sample, sample_base, organ, histological_diagnosis, type) %>%
+      summarise(
+        n_cells = n(),
+        mean_nFeature = round(mean(nFeature_RNA, na.rm = TRUE), 1),
+        mean_nCount = round(mean(nCount_RNA, na.rm = TRUE), 1),
+        .groups = "drop"
+      ) %>%
+      arrange(sample)
+  }
+
+  # Add replicate information if available
+  if("replicate_status" %in% metadata_cols) {
+    replicate_info <- mouse_tma@meta.data %>%
+      filter(!is.na(sample)) %>%
+      group_by(sample) %>%
+      summarise(
+        replicate_status = dplyr::first(replicate_status),
+        .groups = "drop"
+      )
+    sample_info <- left_join(sample_info, replicate_info, by = "sample")
+  }
+
+  # Add FOVs of interest from Excel file
+  tryCatch({
+    fov_data <- readxl::read_excel("/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Mouse_TMA_Map_HE_CosMx_2025.xlsx", sheet = "Mice_TMA_List") %>%
+      filter(!is.na(Sample), Organ == "brain") %>%
+      select(Sample, fov_of_interest = `FOVs of interest at 50uM`) %>%
+      rename(sample = Sample) %>%
+      mutate(sample = as.character(sample))  # Convert to character to match metadata type
+
+    sample_info <- left_join(sample_info, fov_data, by = "sample")
+  }, error = function(e) {
+    cat("Note: Could not load FOV information from Excel file:", e$message, "\n")
+  })
+
+} else {
+  cat("⚠️  Warning: Some required metadata columns are missing.\n")
+  cat("Available columns:", paste(metadata_cols, collapse = ", "), "\n")
+  cat("Required columns:", paste(required_cols, collapse = ", "), "\n")
+}
+```
+
+```{r brain-sample-table, echo=FALSE}
+# Display the interactive table (separate chunk for proper rendering)
+if(exists("sample_info")) {
+  DT::datatable(
+    sample_info,
+    caption = "Brain Tissue Sample Information",
+    options = list(
+      pageLength = 20,
+      scrollX = TRUE,
+      autoWidth = TRUE,
+      columnDefs = list(
+        list(className = 'dt-center', targets = '_all')
+      )
+    ),
+    rownames = FALSE
+  ) %>%
+    DT::formatStyle(
+      columns = colnames(sample_info),
+      fontSize = '12px'
+    )
+} else if("sample" %in% colnames(mouse_tma@meta.data)) {
+  # Fallback basic table
+  basic_info <- mouse_tma@meta.data %>%
+    group_by(sample) %>%
+    summarise(n_cells = n(), .groups = "drop")
+
+  DT::datatable(basic_info, caption = "Basic Sample Information")
+}
+```
+
+```{r brain-sample-summary}
+# Print summary statistics (separate chunk)
+if(exists("sample_info")) {
+  cat("=== Dataset Summary ===\n")
+  cat(sprintf("Total number of samples: %d\n", nrow(sample_info)))
+  cat(sprintf("Total number of cells: %s\n", format(sum(sample_info$n_cells), big.mark = ",")))
+  cat(sprintf("Cells per sample (range): %s - %s\n",
+              format(min(sample_info$n_cells), big.mark = ","),
+              format(max(sample_info$n_cells), big.mark = ",")))
+  cat(sprintf("Cells per sample (median): %s\n",
+              format(median(sample_info$n_cells), big.mark = ",")))
+
+  # Sample type distribution
+  cat("\n=== Sample Type Distribution ===\n")
+  type_summary <- sample_info %>%
+    group_by(type) %>%
+    summarise(
+      n_samples = n(),
+      total_cells = sum(n_cells),
+      .groups = "drop"
+    )
+
+  for(i in 1:nrow(type_summary)) {
+    cat(sprintf("  %s:\n", type_summary$type[i]))
+    cat(sprintf("    - Samples: %d\n", type_summary$n_samples[i]))
+    cat(sprintf("    - Cells: %s\n", format(type_summary$total_cells[i], big.mark = ",")))
+  }
+
+  # Histological diagnosis distribution
+  cat("\n=== Histological Diagnosis Distribution ===\n")
+  diag_summary <- sample_info %>%
+    group_by(histological_diagnosis) %>%
+    summarise(
+      n_samples = n(),
+      total_cells = sum(n_cells),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(total_cells))
+
+  for(i in 1:nrow(diag_summary)) {
+    cat(sprintf("  %s:\n", diag_summary$histological_diagnosis[i]))
+    cat(sprintf("    - Samples: %d\n", diag_summary$n_samples[i]))
+    cat(sprintf("    - Cells: %s\n", format(diag_summary$total_cells[i], big.mark = ",")))
+  }
+
+  # Quality metrics summary
+  cat("\n=== Quality Metrics Summary ===\n")
+  cat(sprintf("Mean features per cell (across all samples): %.1f\n",
+              mean(mouse_tma@meta.data$nFeature_RNA, na.rm = TRUE)))
+  cat(sprintf("Mean counts per cell (across all samples): %.1f\n",
+              mean(mouse_tma@meta.data$nCount_RNA, na.rm = TRUE)))
+}
+```
+
+# Dimension Reduction and Clustering
+
+## Check Existing Analysis
+
+```{r check-analysis}
+# Check if dimension reduction and clustering have already been performed
+cat("=== Checking Existing Analysis Components ===\n\n")
+
+# Check for reductions
+available_reductions <- names(mouse_tma@reductions)
+cat("Available dimension reductions:", paste(available_reductions, collapse = ", "), "\n")
+
+has_pca <- "pca" %in% available_reductions
+has_umap <- "umap" %in% available_reductions
+has_clusters <- "seurat_clusters" %in% colnames(mouse_tma@meta.data)
+
+cat(sprintf("  - PCA: %s\n", ifelse(has_pca, "✓ Present", "✗ Missing")))
+cat(sprintf("  - UMAP: %s\n", ifelse(has_umap, "✓ Present", "✗ Missing")))
+cat(sprintf("  - Clusters: %s\n", ifelse(has_clusters, "✓ Present", "✗ Missing")))
+
+# Check for normalized data
+available_assays <- names(mouse_tma@assays)
+has_sct <- "SCT" %in% available_assays
+has_integrated <- "integrated" %in% available_assays
+
+cat(sprintf("  - SCT normalization: %s\n", ifelse(has_sct, "✓ Present", "✗ Missing")))
+cat(sprintf("  - Integration: %s\n", ifelse(has_integrated, "✓ Present", "✗ Missing")))
+
+needs_processing <- !has_pca || !has_umap || !has_clusters
+```
+
+## Run Dimension Reduction and Clustering (if needed)
+
+```{r run-analysis, fig.width=14, fig.height=10}
+if(needs_processing) {
+  cat("\n⚠️  Running dimension reduction and clustering...\n\n")
+
+  # Check if we have multiple samples for integration
+  if("sample" %in% colnames(mouse_tma@meta.data)) {
+    n_samples <- length(unique(mouse_tma@meta.data$sample[!is.na(mouse_tma@meta.data$sample)]))
+    cat(sprintf("Number of samples: %d\n", n_samples))
+
+    if(n_samples > 1) {
+      # Multiple samples - use integration
+      cat("Running SCTransform with sample integration...\n")
+
+      # Split by sample
+      samples_list <- SplitObject(mouse_tma, split.by = "sample")
+
+      # SCTransform each sample
+      samples_list <- lapply(samples_list, function(x) {
+        SCTransform(x, verbose = FALSE)
+      })
+
+      # Find integration anchors
+      integration_features <- SelectIntegrationFeatures(samples_list, nfeatures = 3000)
+      samples_list <- PrepSCTIntegration(samples_list, anchor.features = integration_features)
+      integration_anchors <- FindIntegrationAnchors(
+        object.list = samples_list,
+        normalization.method = "SCT",
+        anchor.features = integration_features,
+        verbose = FALSE
+      )
+
+      # Integrate data
+      mouse_tma <- IntegrateData(
+        anchorset = integration_anchors,
+        normalization.method = "SCT",
+        verbose = FALSE
+      )
+
+      cat("✓ Integration completed\n")
+      DefaultAssay(mouse_tma) <- "integrated"
+
+    } else {
+      # Single sample - just SCTransform
+      cat("Single sample - running SCTransform without integration...\n")
+      mouse_tma <- SCTransform(mouse_tma, verbose = FALSE)
+      DefaultAssay(mouse_tma) <- "SCT"
+    }
+  } else {
+    # No sample information - just SCTransform
+    cat("No sample information - running SCTransform...\n")
+    mouse_tma <- SCTransform(mouse_tma, verbose = FALSE)
+    DefaultAssay(mouse_tma) <- "SCT"
+  }
+
+  # Run PCA
+  cat("Running PCA...\n")
+  mouse_tma <- RunPCA(mouse_tma, npcs = 50, verbose = FALSE)
+
+  # Determine optimal number of PCs (simple method)
+  stdev <- mouse_tma@reductions$pca@stdev
+  var_explained <- (stdev^2) / sum(stdev^2) * 100
+  cumvar <- cumsum(var_explained)
+  n_pcs <- min(which(cumvar > 90))
+  n_pcs <- min(max(n_pcs, 20), 30)  # Use between 20-30 PCs
+
+  cat(sprintf("Using %d PCs (explaining %.1f%% variance)\n", n_pcs, cumvar[n_pcs]))
+
+  # Run UMAP
+  cat("Running UMAP...\n")
+  mouse_tma <- RunUMAP(mouse_tma, dims = 1:n_pcs, verbose = FALSE)
+
+  # Find neighbors and clusters
+  cat("Finding neighbors and clusters...\n")
+  mouse_tma <- FindNeighbors(mouse_tma, dims = 1:n_pcs, verbose = FALSE)
+  mouse_tma <- FindClusters(mouse_tma, resolution = 0.6, verbose = FALSE)
+
+  cat("\n✓ Dimension reduction and clustering completed!\n")
+
+} else {
+  cat("\n✓ Dimension reduction and clustering already present in object\n")
+
+  # Set appropriate default assay
+  if(has_integrated) {
+    DefaultAssay(mouse_tma) <- "integrated"
+  } else if(has_sct) {
+    DefaultAssay(mouse_tma) <- "SCT"
+  }
+}
+
+# Display clustering summary
+if("seurat_clusters" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== Clustering Summary ===\n")
+  cluster_counts <- table(mouse_tma$seurat_clusters)
+  cat(sprintf("Number of clusters: %d\n", length(cluster_counts)))
+  cat("\nCells per cluster:\n")
+  for(i in 1:length(cluster_counts)) {
+    pct <- round(cluster_counts[i] / sum(cluster_counts) * 100, 2)
+    cat(sprintf("  Cluster %s: %6d cells (%5.2f%%)\n",
+                names(cluster_counts)[i],
+                cluster_counts[i],
+                pct))
+  }
+}
+```
+
+## UMAP Visualization
+
+```{r umap-viz, fig.width=16, fig.height=12}
+if("umap" %in% names(mouse_tma@reductions)) {
+
+  # Plot by clusters
+  p1 <- DimPlot(mouse_tma,
+                reduction = "umap",
+                group.by = "seurat_clusters",
+                label = TRUE,
+                repel = TRUE,
+                pt.size = 0.5) +
+    ggtitle("UMAP by Cluster") +
+    theme_minimal()
+
+  # Plot by sample if available
+  if("sample" %in% colnames(mouse_tma@meta.data)) {
+    p2 <- DimPlot(mouse_tma,
+                  reduction = "umap",
+                  group.by = "sample",
+                  pt.size = 0.5) +
+      ggtitle("UMAP by Sample") +
+      theme_minimal()
+
+    # Plot by histological diagnosis if available
+    if("histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+      p3 <- DimPlot(mouse_tma,
+                    reduction = "umap",
+                    group.by = "histological_diagnosis",
+                    pt.size = 0.5) +
+        ggtitle("UMAP by Histological Diagnosis") +
+        theme_minimal()
+
+      print(p1)
+      print(p2)
+      print(p3)
+    } else {
+      print(p1)
+      print(p2)
+    }
+  } else {
+    print(p1)
+  }
+
+} else {
+  cat("⚠️  UMAP reduction not available\n")
+}
+```
+
+
+# Cluster Annotation
+
+```{r annotation-variables-setup, echo=FALSE, message=FALSE}
+# Compute all_clusters (required by export-cluster-annotations)
+all_clusters <- as.character(sort(as.numeric(as.character(
+  unique(mouse_tma$seurat_clusters)))))
+
+# HES Cell Type marker genes (required by final-annotation-dotplot)
+brain_marker_genes_HES_celltype <- list(
+  "Dentate gyrus granule cells"             = c("Prox1", "Wfs1"),
+  "Telencephalon inhibitory interneurons"   = c("Sst", "Kit"),
+  "Telencephalon Excitatory Neurons"        = c("Tox"),
+  "Dopaminergic"                            = c("Th", "Slc6a3"),
+  "Fibrous Astro"                           = c("Gfap", "Cryab"),
+  "Radial Glia"                             = c("Vim", "Sox2"),
+  "OPCs"                                    = c("Pdgfra", "Cspg4", "Bmp4", "Cxcl12"),
+  "NG2 Glia"                                = c("Cspg4", "Pdgfra"),
+  "Purkinje Cells"                          = c("Pcp2", "Car8", "Grid2", "Calb1"),
+  "Microglia"                               = c("Csf1r", "C1qa"),
+  "Ependymal Cells"                         = c("Rarres2", "Kitl"),
+  "Choroid plexus epithelial cells"         = c("Clic6", "Folr1"),
+  "Vascular Endothelial cells"              = c("Vtn", "Rgs5", "Pecam1", "Cdh5"),
+  "Venous EC"                               = c("Nr2f2", "Slc38a5"),
+  "Pericytes"                               = c("Pdgfrb", "Cspg4", "Vwf"),
+  "Vascular SMC"                            = c("Acta2", "Myh11", "Tagln", "Clu"),
+  "Meningeal and perivascular fibroblasts"  = c("Col1a1", "Col3a1", "Dcn"),
+  "VLMC"                                    = c("Igf2", "Col15a1", "Il33", "Angptl1"),
+  "T Cells"                                 = c("Cd3d", "Itk"),
+  "B Cells"                                 = c("Cd79a", "Ms4a1", "Igkc"),
+  "Perivascular macrophages"                = c("Cd68", "Mrc1", "Maf", "Pf4"),
+  "Border-associated macrophages"           = c("Mrc1", "Maf", "Pf4"),
+  "Monocytes"                               = c("Il1b", "S100a9", "Hp"),
+  "NK Cells"                                = c("Ccl5", "Fcer1g"),
+  "Olfactory Ensheathing Cells (OEC)"       = c("Apod", "Vtn"),
+  "Reactive Astrocytes"                     = c("Gfap", "Serpina3n", "Lcn2", "Clu"),
+  "Glutaminergic and non-glutaminergic Neuroblasts" = c("Mki67", "Top2a", "Sox4")
+)
+
+brain_marker_genes_HES_cellstate <- list(
+  "Activated Microglia"                    = c("Aif1", "Cd68", "Apoe"),
+  "Proliferating Cells"                    = c("Mki67", "Top2a", "Pcna", "Ccnd1"),
+  "Glioma General"                         = c("Sox2"),
+  "GBM Core Markers"                       = c("Egfr", "Pdgfra", "Pten"),
+  "Proneural Markers"                      = c("Erbb3", "Pdgfra"),
+  "Classical GBM"                          = c("Egfr", "Notch1", "Sox9"),
+  "Mesenchymal GBM"                        = c("Cd44", "Fn1", "Serpine1", "Tgfb1", "Stat3"),
+  "EMT Markers"                            = c("Snai1", "Twist1", "Vim"),
+  "Glioma Stem Cells"                      = c("Sox2", "Cd44"),
+  "Stem/Progenitor"                        = c("Sox2", "Notch1"),
+  "Hypoxia Response"                       = c("Vegfa", "Hif1a", "Slc2a1"),
+  "Angiogenesis"                           = c("Vegfa", "Angpt2", "Flt1", "Kdr"),
+  "Invasion Markers"                       = c("Mmp2", "Mmp9", "Mmp14", "Timp1"),
+  "Migration"                              = c("Cxcr4", "Met", "Cxcl12"),
+  "Anti-Apoptotic"                         = c("Bcl2", "Bcl2l1", "Birc5"),
+  "Glycolysis"                             = c("Ldha", "Slc2a1"),
+  "Immune Checkpoint"                      = c("Cd274", "Pdcd1lg2", "Cd80", "Cd86"),
+  "glioblastoma-associated fibroblasts"    = c("Acta2", "Pdgfrb", "Fap")
+)
+```
+
+## Final Cluster Annotation
+
+Final cluster names were curated by integrating evidence from the original annotation, HES marker-based scoring, and LLM predictions. Names are loaded from `Final_Cluster_Annotation_HES_LLM.xlsx`.
+
+```{r final-annotation-load, results='asis'}
+library(readxl)
+library(kableExtra)
+
+final_xlsx <- "/mnt/BBSR2/Yong/Projects/Hatim/mouse_TMA/Final_Cluster_Annotation_HES_LLM.xlsx"
+final_df   <- as.data.frame(read_excel(final_xlsx))
+
+# Clean up: strip leading "N- " prefix that mirrors cluster number
+final_df$Final_Name <- trimws(sub("^[0-9]+[-–] *", "", final_df$`Final cluster name`))
+
+# Build named vector: cluster id -> final name
+final_annotation <- setNames(final_df$Final_Name,
+                              as.character(final_df$Cluster))
+
+# Final cluster names are loaded directly from Final_Cluster_Annotation_HES_LLM.xlsx
+# No manual overrides needed — all annotations are maintained in the Excel file
+
+# Add to Seurat object
+# Excel uses 0-based cluster IDs; seurat_clusters is now 1-based, so subtract 1 for lookup
+final_vec <- final_annotation[as.character(as.numeric(as.character(mouse_tma$seurat_clusters)) - 1)]
+names(final_vec) <- colnames(mouse_tma)
+mouse_tma <- AddMetaData(mouse_tma, metadata = final_vec,
+                          col.name = "Final_Annotation")
+
+cat("✓ Final_Annotation added to Seurat object\n")
+
+# Build custom colour palette: red shades for tumour-associated cells, distinct hues for others
+final_annots_all <- sort(unique(na.omit(mouse_tma$Final_Annotation)))
+is_tumor_color   <- grepl(
+  "glioma|tumor|OPC-like|Mesenchymal|Hybrid|Choroid",
+  final_annots_all, ignore.case = TRUE
+)
+n_tumor_col <- sum(is_tumor_color)
+n_other_col <- sum(!is_tumor_color)
+
+tumor_reds    <- colorRampPalette(c("#8B0000", "#FFAAAA"))(n_tumor_col)
+other_palette <- c("#4472C4", "#70AD47", "#FFC000", "#9E478E", "#00B050",
+                   "#3B5998", "#B8860B", "#008B8B", "#6A5ACD", "#2E8B57",
+                   "#DAA520", "#1F77B4", "#808000", "#5E3C99", "#D95F02")
+
+annotation_colors <- setNames(rep(NA_character_, length(final_annots_all)),
+                               final_annots_all)
+annotation_colors[is_tumor_color]  <- tumor_reds
+annotation_colors[!is_tumor_color] <- other_palette[seq_len(n_other_col)]
+
+cat(sprintf("  Tumour cell types (%d, red shades): %s\n",
+            n_tumor_col, paste(final_annots_all[is_tumor_color], collapse = ", ")))
+cat(sprintf("  Other cell types  (%d): %s\n",
+            n_other_col, paste(final_annots_all[!is_tumor_color], collapse = ", ")))
+
+# Update final_annotation keys to 1-based to match shifted seurat_clusters
+names(final_annotation) <- as.character(as.numeric(names(final_annotation)) + 1)
+
+# Backward-compatible alias for commented-out validation chunks
+cluster_annotation <- final_annotation
+
+# Display summary table (shift Cluster to 1-based for display)
+display_df <- final_df[, c("Cluster", "Original", "HES_Type", "LLM_Type",
+                            "Final_Name")]
+display_df$Cluster <- as.character(as.numeric(display_df$Cluster) + 1)
+kable(display_df,
+      format    = "html",
+      col.names = c("Cluster", "Original", "HES Cell Type",
+                    "LLM Cell Type", "Final Cluster Name"),
+      caption   = "Final Cluster Annotation Summary") |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed","responsive"),
+                full_width = TRUE, font_size = 12) |>
+  column_spec(1, bold = TRUE, width = "3em") |>
+  column_spec(5, bold = TRUE, color = "darkblue")
+```
+
+```{r final-annotation-umap, fig.width=16, fig.height=12}
+# UMAP coloured by Final Annotation
+p_final <- DimPlot(mouse_tma,
+                   reduction  = "umap",
+                   group.by   = "Final_Annotation",
+                   label      = TRUE,
+                   repel      = TRUE,
+                   label.size = 3.5,
+                   pt.size    = 0.3) +
+  scale_color_manual(values = annotation_colors) +
+  ggtitle("Final Cluster Annotation") +
+  theme_minimal() +
+  theme(legend.text  = element_text(size = 9),
+        legend.title = element_text(size = 10, face = "bold"),
+        plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+        axis.title   = element_text(size = 11))
+print(p_final)
+
+# Same UMAP without labels
+p_final_nolabel <- DimPlot(mouse_tma,
+                   reduction  = "umap",
+                   group.by   = "Final_Annotation",
+                   label      = FALSE,
+                   pt.size    = 0.3) +
+  scale_color_manual(values = annotation_colors) +
+  ggtitle("Final Cluster Annotation (no labels)") +
+  theme_minimal() +
+  theme(legend.text  = element_text(size = 9),
+        legend.title = element_text(size = 10, face = "bold"),
+        plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+        axis.title   = element_text(size = 11))
+print(p_final_nolabel)
+```
+
+```{r final-annotation-dotplot, fig.width=32, fig.height=14, dpi=150}
+# Dot plot: HES cell type markers across final-annotated clusters
+DefaultAssay(mouse_tma) <- "RNA"
+data_mat_fn <- GetAssayData(mouse_tma, assay = "RNA", layer = "counts")
+
+ct_markers_fn <- unique(unlist(lapply(brain_marker_genes_HES_celltype, function(m) {
+  g <- intersect(m, rownames(data_mat_fn))
+  g[rowSums(data_mat_fn[g, , drop = FALSE]) > 0]
+})))
+
+# Order clusters numerically for y-axis (unique() handles duplicate annotation names)
+final_levels <- unique(final_annotation[order(as.numeric(names(final_annotation)))])
+Idents(mouse_tma) <- factor(
+  final_annotation[as.character(mouse_tma$seurat_clusters)],
+  levels = final_levels
+)
+
+if(length(ct_markers_fn) > 0) {
+  tryCatch({
+    p <- DotPlot(mouse_tma,
+                 features  = ct_markers_fn,
+                 dot.scale = 20,
+                 cols      = c("lightgrey", "firebrick3")) +
+      RotatedAxis() +
+      labs(title = "Cell Type Marker Expression — Final Annotation",
+           x = "Marker Gene", y = "Cluster") +
+      theme(axis.text.x  = element_text(angle = 45, hjust = 1, size = 18),
+            axis.text.y  = element_text(size = 18),
+            plot.title   = element_text(size = 22, face = "bold", hjust = 0.5),
+            axis.title   = element_text(size = 18),
+            legend.text  = element_text(size = 15),
+            legend.title = element_text(size = 16))
+    print(p)
+  }, error = function(e) message("DotPlot error: ", conditionMessage(e)))
+}
+```
+
+```{r annotation-viz, fig.width=18, fig.height=14}
+# UMAP Visualization with Manual Cell Annotations
+
+# 1. Overall UMAP with cell type labels
+cat("\n=== Generating UMAP Visualizations ===\n\n")
+
+p1 <- DimPlot(mouse_tma,
+              reduction = "umap",
+              group.by = "Final_Annotation",
+              label = TRUE,
+              repel = TRUE,
+              label.size = 5,
+              pt.size = 0.5) +
+  scale_color_manual(values = annotation_colors) +
+  ggtitle("UMAP: Final Cluster Annotations (Mouse Brain Tumor)") +
+  theme_minimal() +
+  theme(legend.position = "right",
+        legend.text = element_text(size = 12),
+        legend.title = element_text(size = 13, face = "bold"),
+        axis.title = element_text(size = 14, face = "bold"),
+        axis.text = element_text(size = 12),
+        plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+
+print(p1)
+
+# 2. UMAP by major cell type category
+cat("\nCreating major cell type category annotations...\n")
+
+# Create major category column
+# Glioma: clusters 1 and 3 (core glioma)
+# Glioma-associated: clusters 5, 11, 12, 13, 14, 19, 20
+glioma_clusters       <- c(1, 3)
+glioma_assoc_clusters <- c(5, 11, 12, 13, 14, 19, 20)
+cluster_int <- as.integer(as.character(mouse_tma$seurat_clusters))
+
+mouse_tma$Cell_Type_Category <- case_when(
+  cluster_int %in% glioma_clusters       ~ "Glioma",
+  cluster_int %in% glioma_assoc_clusters ~ "Glioma-associated",
+  grepl("Microglia|TAM|myeloid|neutrophil|Macrophage", mouse_tma$Final_Annotation, ignore.case = TRUE) ~ "Immune (Myeloid)",
+  grepl("Endothelial|Pericyte|Vascular|vascular|mural", mouse_tma$Final_Annotation, ignore.case = TRUE) ~ "Vascular",
+  grepl("neuron|Neuron|interneuron|Interneuron", mouse_tma$Final_Annotation, ignore.case = TRUE) ~ "Neuronal",
+  TRUE ~ "Other"
+)
+
+# Shared color palette for Cell_Type_Category
+cat_colors <- c(
+  "Glioma"            = "#E41A1C",
+  "Glioma-associated" = "#FF7F00",
+  "Immune (Myeloid)"  = "#377EB8",
+  "Vascular"          = "#4DAF4A",
+  "Neuronal"          = "#984EA3",
+  "Other"             = "#CCCCCC"
+)
+
+p2 <- DimPlot(mouse_tma,
+              reduction = "umap",
+              group.by = "Cell_Type_Category",
+              pt.size = 0.5) +
+  ggtitle("UMAP: Major Cell Type Categories") +
+  scale_color_manual(values = cat_colors) +
+  theme_minimal() +
+  theme(legend.position = "right",
+        legend.text = element_text(size = 12),
+        legend.title = element_text(size = 13, face = "bold"),
+        axis.title = element_text(size = 14, face = "bold"),
+        axis.text = element_text(size = 12),
+        plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+
+print(p2)
+
+# 3. Side-by-side comparison: Clusters vs Annotations
+p3_clusters <- DimPlot(mouse_tma,
+                       reduction = "umap",
+                       group.by = "seurat_clusters",
+                       label = TRUE,
+                       label.size = 5,
+                       pt.size = 0.5) +
+  ggtitle("Seurat Clusters") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        axis.title = element_text(size = 14, face = "bold"),
+        axis.text = element_text(size = 12),
+        plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+
+p3_annot <- DimPlot(mouse_tma,
+                    reduction = "umap",
+                    group.by = "Cell_Type_Category",
+                    label = FALSE,
+                    pt.size = 0.5) +
+  ggtitle("Cell Type Categories") +
+  scale_color_manual(values = cat_colors) +
+  theme_minimal() +
+  theme(legend.text = element_text(size = 12),
+        legend.title = element_text(size = 13, face = "bold"),
+        axis.title = element_text(size = 14, face = "bold"),
+        axis.text = element_text(size = 12),
+        plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+
+print(p3_clusters)
+print(p3_annot)
+```
+
+<!--
+```{r annotation-by-sample, fig.width=14, fig.height=12}
+# 4. UMAP per sample (one plot per sample)
+if("sample" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== UMAP by Sample (one per sample) ===\n")
+  samples_all <- sort(unique(na.omit(mouse_tma@meta.data$sample)))
+
+  for(samp in samples_all) {
+    cells_samp <- colnames(mouse_tma)[mouse_tma@meta.data$sample == samp & !is.na(mouse_tma@meta.data$sample)]
+    if(length(cells_samp) < 5) next
+    p_s <- DimPlot(mouse_tma[, cells_samp],
+                   reduction = "umap",
+                   group.by = "Final_Annotation",
+                   label = FALSE,
+                   pt.size = 0.5) +
+      scale_color_manual(values = annotation_colors) +
+      ggtitle(paste("Sample:", samp)) +
+      theme_minimal() +
+      theme(legend.position = "right",
+            legend.text = element_text(size = 9),
+            axis.title = element_text(size = 12, face = "bold"),
+            plot.title = element_text(size = 14, face = "bold", hjust = 0.5))
+    print(p_s)
+  }
+}
+```
+-->
+
+```{r annotation-by-diagnosis, fig.width=14, fig.height=12}
+# 5. UMAP split by histological diagnosis (if available)
+if("histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== UMAP by Histological Diagnosis ===\n")
+
+  diags_all <- sort(unique(na.omit(mouse_tma@meta.data$histological_diagnosis)))
+
+  for(diag in diags_all) {
+    cells_diag <- colnames(mouse_tma)[mouse_tma@meta.data$histological_diagnosis == diag &
+                                       !is.na(mouse_tma@meta.data$histological_diagnosis)]
+    if(length(cells_diag) < 5) next
+
+    p_d <- DimPlot(mouse_tma[, cells_diag],
+                   reduction = "umap",
+                   group.by = "Final_Annotation",
+                   label = FALSE,
+                   pt.size = 0.4) +
+      scale_color_manual(values = annotation_colors) +
+      ggtitle(paste("Final Annotation —", diag)) +
+      theme_minimal() +
+      theme(legend.position = "right",
+            legend.text = element_text(size = 9),
+            axis.title = element_text(size = 12, face = "bold"),
+            plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+    print(p_d)
+
+    p_d_cat <- DimPlot(mouse_tma[, cells_diag],
+                       reduction = "umap",
+                       group.by = "Cell_Type_Category",
+                       label = FALSE,
+                       pt.size = 0.4) +
+      scale_color_manual(values = cat_colors) +
+      ggtitle(paste("Cell Type Categories —", diag)) +
+      theme_minimal() +
+      theme(legend.position = "right",
+            legend.text = element_text(size = 10),
+            axis.title = element_text(size = 12, face = "bold"),
+            plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+    print(p_d_cat)
+  }
+}
+```
+
+```{r annotation-summary-text}
+cat("\n✅ NOTE: Manual annotations have been applied based on comprehensive marker analysis.")
+cat("\n   See the detailed annotation table above for rationale of each cluster assignment.\n")
+cat("\n   Key findings:")
+cat("\n   - Tumor states: OPC-like/proneural (g0, g2), mesenchymal (g18), transitional (g10), unknown (g5, g8, g17)")
+cat("\n   - Immune: Microglia (g7), M2 TAMs (g6, g11, g20), and activated tumor-infiltrating neutrophils (g14)")
+cat("\n   - Vascular: Endothelial (g3), pericytes (g15, g21), and interfaces (g19)")
+cat("\n   - Neuronal: Interneurons and tumor-adjacent stressed neurons (g1, g4, g13, g16)\n")
+```
+
+## Export Cluster Annotations
+
+```{r export-cluster-annotations}
+# Build annotation export table
+cluster_counts <- table(mouse_tma$seurat_clusters)
+
+annotation_export <- data.frame(
+  cluster_id       = all_clusters,
+  annotation       = final_annotation[all_clusters],
+  n_cells          = as.integer(cluster_counts[all_clusters]),
+  pct_cells        = round(as.integer(cluster_counts[all_clusters]) /
+                             sum(cluster_counts) * 100, 2),
+  row.names        = NULL,
+  stringsAsFactors = FALSE
+)
+
+# Save to CSV alongside the Rmd file
+out_csv <- file.path(
+  dirname(knitr::current_input(dir = TRUE)),
+  "cluster_annotations.csv"
+)
+write.csv(annotation_export, out_csv, row.names = FALSE)
+
+cat(sprintf("✓ Cluster annotations exported to: %s\n", out_csv))
+cat(sprintf("  %d clusters, %s total cells\n",
+            nrow(annotation_export),
+            format(sum(annotation_export$n_cells), big.mark = ",")))
+
+# Display as interactive table for in-report review
+DT::datatable(
+  annotation_export,
+  caption  = "Cluster Annotations — edit 'annotation' column in the CSV to correct labels",
+  options  = list(pageLength = 25, scrollX = TRUE,
+                  columnDefs = list(list(className = "dt-center", targets = "_all"))),
+  rownames = FALSE
+)
+```
+
+# Validation of Cell Annotations Using Published Reference Markers
+
+This section validates the manual cluster annotations using cell type-specific markers compiled from published transcriptomic studies (Zhang et al., J Neuroscience 2014; Marques et al., Science 2016; Marques et al., Dev Cell 2018). These reference markers are from Columns M-U in the CosMx 1K panel file.
+
+**Reference Cell Types:**
+- **Oligodendrocyte lineage**: OPC markers, mature oligodendrocyte (MOL) markers, and glioma-associated antigens
+- **Astrocytes**: Reactive and normal astrocyte markers
+- **Microglia**: Homeostatic and activated microglia markers
+- **Vascular cells**: Endothelial and pericyte markers
+- **Neural stem cells**: Adult neural stem cell (aNSC) markers
+- **Neurons**: Neuronal markers (note: no specific markers in reference list)
+
+## Define Reference Markers from Published Studies
+
+```{r define-reference-markers}
+# Reference markers from columns M-U (Zhang et al 2014, Marques et al 2016/2018)
+reference_markers <- list(
+  "Oligodendrocyte/Glioma-associated" = c("Ccnd1", "Cd276", "Cspg4", "Pdgfra"),
+  "OPC (Oligodendrocyte Progenitor)" = c("Bmp4", "Pdgfra", "S100a6"),
+  "Mature Oligodendrocyte (MOL)" = c("Itgb4", "Ndrg1", "S100b"),
+  "Astrocyte" = c("Cd38", "Cxcl14", "Egfr", "Fgfr3", "Hgf", "Sox9", "Vegfa"),
+  "Microglia" = c("C1qa", "Ccl3", "Ccl4", "Ccl9", "Ccr7", "Cd300a", "Cd83", "Cxcl16", "Gdf15", "Hck", "Il1b", "Osm"),
+  "Endothelial" = c("Cd34", "Efna1", "Mecom", "Ptgis", "Sigirr", "Tie1", "Vwa1"),
+  "Pericyte" = c("Col1a1", "Col1a2", "Col3a1", "Col4a5", "Cyp1b1", "Dcn", "Igf2", "S100a10", "Twist1", "Vtn"),
+  "Adult Neural Stem Cell (aNSC)" = c("Birc5", "Dll1", "Hmgb2", "Nusap1", "Sox4", "Stmn1")
+)
+
+cat("=== Reference Cell Type Markers from Published Studies ===\n\n")
+
+# Check availability in dataset
+reference_markers_available <- list()
+for(cell_type in names(reference_markers)) {
+  markers <- reference_markers[[cell_type]]
+  available <- markers[markers %in% rownames(mouse_tma)]
+  missing <- setdiff(markers, available)
+
+  reference_markers_available[[cell_type]] <- available
+
+  cat(sprintf("%s:\n", cell_type))
+  cat(sprintf("  - Total markers: %d\n", length(markers)))
+  cat(sprintf("  - Available: %d (%.1f%%)\n", length(available), 100*length(available)/length(markers)))
+  if(length(available) > 0) {
+    cat(sprintf("  - Markers: %s\n", paste(available, collapse = ", ")))
+  }
+  if(length(missing) > 0) {
+    cat(sprintf("  - Missing: %s\n", paste(missing, collapse = ", ")))
+  }
+  cat("\n")
+}
+
+# Remove categories with no available markers
+reference_markers_available <- reference_markers_available[sapply(reference_markers_available, length) > 0]
+```
+
+## Reference Marker Expression Across Clusters
+
+```{r reference-marker-dotplot, fig.width=16, fig.height=14}
+if(length(reference_markers_available) > 0) {
+
+  cat("\n=== Reference Marker Expression Dot Plots ===\n\n")
+
+  DefaultAssay(mouse_tma) <- "RNA"
+
+  # Create ordered list of markers grouped by cell type
+  # Handle duplicates by keeping first occurrence only
+  markers_ordered <- list()
+  markers_seen <- c()
+
+  for(cell_type in names(reference_markers_available)) {
+    markers <- reference_markers_available[[cell_type]]
+    # Remove markers already seen in previous categories
+    unique_markers <- setdiff(markers, markers_seen)
+
+    if(length(unique_markers) > 0) {
+      markers_ordered[[cell_type]] <- unique_markers
+      markers_seen <- c(markers_seen, unique_markers)
+    }
+  }
+
+  # Flatten to vector for DotPlot (now guaranteed to be unique)
+  all_markers_ordered <- unlist(markers_ordered, use.names = FALSE)
+
+  cat("Cell type markers to display (duplicates removed):\n")
+  for(cell_type in names(markers_ordered)) {
+    if(length(markers_ordered[[cell_type]]) > 0) {
+      cat(sprintf("  %s: %s\n", cell_type, paste(markers_ordered[[cell_type]], collapse = ", ")))
+    }
+  }
+  cat(sprintf("\nTotal unique markers: %d\n\n", length(all_markers_ordered)))
+
+  # Check if we have markers to plot
+  if(length(all_markers_ordered) == 0) {
+    cat("⚠️  No markers available for plotting\n")
+  } else {
+    # Use manual annotations if available, otherwise use cluster IDs
+    if("Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+      group_var <- "Final_Annotation"
+      y_label <- "Cell Type"
+
+      # Check for NA values in grouping variable
+      na_count <- sum(is.na(mouse_tma@meta.data[[group_var]]))
+      if(na_count > 0) {
+        cat(sprintf("⚠️  Warning: %d cells have NA in %s\n", na_count, group_var))
+        # Filter out cells with NA annotations for plotting
+        cells_to_plot <- colnames(mouse_tma)[!is.na(mouse_tma@meta.data[[group_var]])]
+        mouse_tma_plot <- mouse_tma[, cells_to_plot]
+      } else {
+        mouse_tma_plot <- mouse_tma
+      }
+    } else {
+      group_var <- "seurat_clusters"
+      y_label <- "Cluster"
+      mouse_tma_plot <- mouse_tma
+    }
+
+    # Create DotPlot grouped by cell type
+    p_dotplot <- DotPlot(mouse_tma_plot,
+                         features = all_markers_ordered,
+                         group.by = group_var,
+                         assay = "RNA",
+                         cols = c("lightgrey", "red"),
+                         dot.scale = 24) +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),
+          axis.text.y = element_text(size = 8),
+          axis.title = element_text(size = 12, face = "bold"),
+          plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+          legend.position = "right") +
+    labs(title = "Reference Cell Type Markers Across Clusters",
+         subtitle = "Zhang et al 2014, Marques et al 2016/2018",
+         x = "Markers (grouped by cell type)",
+         y = y_label) +
+    coord_flip()
+
+  # Add vertical lines to separate cell type groups
+  n_markers <- 0
+  vline_positions <- c()
+  for(cell_type in names(markers_ordered)) {
+    n_markers <- n_markers + length(markers_ordered[[cell_type]])
+    vline_positions <- c(vline_positions, n_markers + 0.5)
+  }
+  # Remove last position (edge of plot)
+  if(length(vline_positions) > 0) {
+    vline_positions <- vline_positions[-length(vline_positions)]
+  }
+
+    p_dotplot <- p_dotplot +
+      geom_vline(xintercept = vline_positions, linetype = "dashed", color = "grey30", size = 0.5)
+
+    print(p_dotplot)
+
+    cat("\nDot plot shows:\n")
+    cat("  - Dot color: Average expression level (grey = low, red = high)\n")
+    cat("  - Dot size: Percentage of cells expressing the marker\n")
+    cat("  - Markers are grouped by cell type (separated by dashed lines)\n")
+    cat("  - Total markers displayed:", length(all_markers_ordered), "\n")
+  }
+}
+```
+
+## Individual Cell Type Dot Plots
+
+For better visualization, here are separate dot plots for each cell type category:
+
+```{r reference-marker-dotplot-by-type, fig.width=12, fig.height=10}
+if(length(reference_markers_available) > 0) {
+
+  DefaultAssay(mouse_tma) <- "RNA"
+
+  # Use manual annotations if available, otherwise use cluster IDs
+  if("Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+    group_var <- "Final_Annotation"
+    y_label <- "Cell Type"
+
+    # Check for NA values and filter if needed
+    na_count <- sum(is.na(mouse_tma@meta.data[[group_var]]))
+    if(na_count > 0) {
+      cat(sprintf("Note: Filtering %d cells with NA annotations\n\n", na_count))
+      cells_to_plot <- colnames(mouse_tma)[!is.na(mouse_tma@meta.data[[group_var]])]
+      mouse_tma_plot <- mouse_tma[, cells_to_plot]
+    } else {
+      mouse_tma_plot <- mouse_tma
+    }
+  } else {
+    group_var <- "seurat_clusters"
+    y_label <- "Cluster"
+    mouse_tma_plot <- mouse_tma
+  }
+
+  for(cell_type in names(reference_markers_available)) {
+    markers <- reference_markers_available[[cell_type]]
+
+    if(length(markers) > 0) {
+      cat(sprintf("\n=== %s (%d markers) ===\n", cell_type, length(markers)))
+
+      p <- DotPlot(mouse_tma_plot,
+                   features = markers,
+                   group.by = group_var,
+                   assay = "RNA",
+                   cols = c("lightgrey", "red"),
+                   dot.scale = 32) +
+        scale_x_discrete(expand = expansion(add = 1.5)) +
+        scale_y_discrete(expand = expansion(add = 1.5)) +
+        coord_cartesian(clip = "off") +
+        theme_minimal() +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 10),
+              axis.text.y = element_text(size = 8),
+              axis.title = element_text(size = 11, face = "bold"),
+              plot.title = element_text(size = 13, face = "bold", hjust = 0.5),
+              legend.position = "right",
+              plot.margin = margin(t = 20, r = 30, b = 20, l = 30)) +
+        labs(title = cell_type,
+             x = "Markers",
+             y = y_label)
+
+      print(p)
+
+      # Print top expressing cell types/clusters for each marker
+      avg_exp <- AverageExpression(mouse_tma_plot,
+                                    features = markers,
+                                    group.by = group_var,
+                                    assays = "RNA",
+                                    slot = "data")
+
+      avg_exp_mat <- as.matrix(avg_exp$RNA)
+
+      cat(sprintf("\nTop expressing %s per marker:\n", tolower(y_label)))
+      for(marker in markers) {
+        if(marker %in% rownames(avg_exp_mat)) {
+          exp_values <- avg_exp_mat[marker, ]
+          # Get top 3
+          top_idx <- order(exp_values, decreasing = TRUE)[1:min(3, length(exp_values))]
+          top_names <- names(exp_values)[top_idx]
+          top_values <- exp_values[top_idx]
+
+          # Format output (may be shorter than 3 if fewer groups exist)
+          output_parts <- sapply(1:length(top_names), function(i) {
+            sprintf("%s (%.2f)", top_names[i], top_values[i])
+          })
+
+          cat(sprintf("  %s: %s\n", marker, paste(output_parts, collapse = ", ")))
+        }
+      }
+      cat("\n")
+    }
+  }
+}
+```
+
+## Immune Cell Marker Analysis
+
+Markers sourced from Hatim's list: *Markers of macrophages microglia neutrophils in mouse brain CosMx*.
+
+### Macrophage Markers Across All Clusters
+
+```{r macrophage-dotplot, fig.width=20, fig.height=12}
+# Macrophage markers from Hatim's list (all present in dataset)
+macrophage_markers <- c(
+  "Itgam", "Ptprc", "Cd68", "Mertk", "Cx3cr1", "Mrc1", "Lyve1",
+  "H2-Aa", "Tnf", "Arg1", "Cd163", "Ccr2", "Cd9", "Fcgr4",
+  "Cd33", "Csf1r", "Tlr2", "Tlr4", "Ccr5", "Maf", "Pf4",
+  "Il1b", "S100a9", "Cd74", "Aif1", "Cd86"
+)
+mac_available <- macrophage_markers[macrophage_markers %in% rownames(mouse_tma)]
+cat(sprintf("Macrophage markers available: %d / %d\n", length(mac_available), length(macrophage_markers)))
+
+DefaultAssay(mouse_tma) <- "RNA"
+cells_ok <- colnames(mouse_tma)[!is.na(mouse_tma$Final_Annotation)]
+mouse_tma_plot <- mouse_tma[, cells_ok]
+
+p_mac <- DotPlot(mouse_tma_plot,
+                 features  = mac_available,
+                 group.by  = "Final_Annotation",
+                 assay     = "RNA",
+                 cols      = c("lightgrey", "firebrick3"),
+                 dot.scale = 10) +
+  RotatedAxis() +
+  scale_x_discrete(expand = expansion(add = 1.2)) +
+  scale_y_discrete(expand = expansion(add = 1.2)) +
+  coord_cartesian(clip = "off") +
+  labs(title    = "Macrophage Markers Across Clusters",
+       subtitle = "Source: Hatim marker list (macrophages)",
+       x = "Marker Gene", y = "Cluster") +
+  theme_minimal() +
+  theme(axis.text.x  = element_text(angle = 45, hjust = 1, size = 11),
+        axis.text.y  = element_text(size = 10),
+        plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+        plot.subtitle = element_text(size = 11, hjust = 0.5),
+        axis.title   = element_text(size = 12),
+        legend.text  = element_text(size = 10),
+        plot.margin  = margin(t = 20, r = 30, b = 20, l = 30))
+print(p_mac)
+```
+
+### Macrophage Key Marker Feature Plots
+
+```{r macrophage-featureplots, fig.width=12, fig.height=10}
+key_mac_markers <- c("Cd163", "Arg1", "Cd86", "Cd68", "Mrc1", "Aif1")
+key_mac_avail   <- key_mac_markers[key_mac_markers %in% rownames(mouse_tma)]
+
+for (marker in key_mac_avail) {
+  p <- FeaturePlot(mouse_tma, features = marker, pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle(sprintf("%s Expression (Macrophage marker)", marker)) +
+    theme_minimal() +
+    theme(plot.title  = element_text(size = 13, face = "bold", hjust = 0.5),
+          axis.title  = element_text(size = 11),
+          legend.text = element_text(size = 10))
+  print(p)
+}
+```
+
+### Neutrophil Markers Across All Clusters
+
+Cluster 9 = Inflammatory neutrophils.
+
+```{r neutrophil-dotplot, fig.width=14, fig.height=12}
+# Neutrophil markers from Hatim's list + shared myeloid markers
+neutrophil_markers <- c("Mpo", "Ptprc", "Arg1", "Cd86", "S100a9", "Il1b")
+neut_available <- neutrophil_markers[neutrophil_markers %in% rownames(mouse_tma)]
+cat(sprintf("Neutrophil markers available: %d / %d\n", length(neut_available), length(neutrophil_markers)))
+
+p_neut <- DotPlot(mouse_tma_plot,
+                  features  = neut_available,
+                  group.by  = "Final_Annotation",
+                  assay     = "RNA",
+                  cols      = c("lightgrey", "firebrick3"),
+                  dot.scale = 10) +
+  RotatedAxis() +
+  scale_x_discrete(expand = expansion(add = 1.2)) +
+  scale_y_discrete(expand = expansion(add = 1.2)) +
+  coord_cartesian(clip = "off") +
+  labs(title    = "Neutrophil Markers Across Clusters",
+       subtitle = "Cluster 9 = Inflammatory neutrophils | Source: Hatim marker list",
+       x = "Marker Gene", y = "Cluster") +
+  theme_minimal() +
+  theme(axis.text.x  = element_text(angle = 45, hjust = 1, size = 11),
+        axis.text.y  = element_text(size = 10),
+        plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+        plot.subtitle = element_text(size = 11, hjust = 0.5),
+        axis.title   = element_text(size = 12),
+        legend.text  = element_text(size = 10),
+        plot.margin  = margin(t = 20, r = 30, b = 20, l = 30))
+print(p_neut)
+```
+
+### Neutrophil Key Marker Feature Plots
+
+```{r neutrophil-featureplots, fig.width=12, fig.height=10}
+key_neut_markers <- c("Mpo", "S100a9", "Arg1", "Il1b")
+key_neut_avail   <- key_neut_markers[key_neut_markers %in% rownames(mouse_tma)]
+
+for (marker in key_neut_avail) {
+  p <- FeaturePlot(mouse_tma, features = marker, pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle(sprintf("%s Expression (Neutrophil marker)", marker)) +
+    theme_minimal() +
+    theme(plot.title  = element_text(size = 13, face = "bold", hjust = 0.5),
+          axis.title  = element_text(size = 11),
+          legend.text = element_text(size = 10))
+  print(p)
+}
+```
+
+### Neutrophil vs Macrophage Comparison in Cluster 9
+
+```{r neutrophil-cluster9, fig.width=16, fig.height=10}
+# Highlight cluster 9 (Inflammatory neutrophils) vs macrophage clusters
+if("Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+
+  # Combined marker set for neutrophil/macrophage comparison
+  immune_compare_markers <- unique(c(neut_available, "Cd68", "Mrc1", "Cd163", "Aif1"))
+  immune_compare_markers <- immune_compare_markers[immune_compare_markers %in% rownames(mouse_tma)]
+
+  # Subset to immune-relevant clusters
+  immune_annots <- c(
+    "Inflammatory neutrophils",
+    "tumor-associated macrophage/myeloid cells",
+    "Activated neuroinflammatory microglia",
+    "Glioma-associated microglia"
+  )
+  immune_annots_present <- immune_annots[immune_annots %in% mouse_tma$Final_Annotation]
+
+  if (length(immune_annots_present) >= 2) {
+    cells_immune <- colnames(mouse_tma)[mouse_tma$Final_Annotation %in% immune_annots_present]
+    mouse_tma_immune <- mouse_tma[, cells_immune]
+    Idents(mouse_tma_immune) <- factor(mouse_tma_immune$Final_Annotation,
+                                        levels = immune_annots_present)
+
+    p_compare <- DotPlot(mouse_tma_immune,
+                         features  = immune_compare_markers,
+                         assay     = "RNA",
+                         cols      = c("lightgrey", "firebrick3"),
+                         dot.scale = 12) +
+      RotatedAxis() +
+      scale_x_discrete(expand = expansion(add = 1.2)) +
+      scale_y_discrete(expand = expansion(add = 1.2)) +
+      coord_cartesian(clip = "off") +
+      labs(title    = "Neutrophil vs Macrophage/Microglia Marker Comparison",
+           subtitle = "Immune clusters only",
+           x = "Marker Gene", y = "Cluster") +
+      theme_minimal() +
+      theme(axis.text.x  = element_text(angle = 45, hjust = 1, size = 12),
+            axis.text.y  = element_text(size = 11),
+            plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+            plot.subtitle = element_text(size = 11, hjust = 0.5),
+            axis.title   = element_text(size = 12),
+            plot.margin  = margin(t = 20, r = 30, b = 20, l = 30))
+    print(p_compare)
+  } else {
+    cat("⚠️  Not enough immune cluster annotations found for comparison.\n")
+    cat("Available annotations:", paste(unique(mouse_tma$Final_Annotation), collapse=", "), "\n")
+  }
+}
+```
+
+<!--
+## Validation: Match Clusters to Reference Cell Types
+
+```{r validate-annotations, fig.width=12, fig.height=8}
+if(length(reference_markers_available) > 0 && "Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== Cluster Validation Against Reference Markers ===\n\n")
+
+  # Calculate average expression per cluster for reference markers
+  validation_results <- list()
+
+  for(cell_type in names(reference_markers_available)) {
+    markers <- reference_markers_available[[cell_type]]
+
+    if(length(markers) > 0) {
+      avg_exp_ct <- AverageExpression(mouse_tma,
+                                      features = markers,
+                                      group.by = "seurat_clusters",
+                                      assays = "RNA",
+                                      slot = "data")
+
+      avg_exp_ct_mat <- as.matrix(avg_exp_ct$RNA)
+
+      # Calculate mean expression across markers for each cluster
+      mean_exp_per_cluster <- colMeans(avg_exp_ct_mat)
+
+      validation_results[[cell_type]] <- mean_exp_per_cluster
+    }
+  }
+
+  # Convert to data frame
+  validation_df <- do.call(cbind, validation_results)
+  validation_df <- as.data.frame(validation_df)
+
+  # Scale for comparison
+  validation_df_scaled <- scale(validation_df)
+
+  # Check for NA/NaN/Inf values in scaled data
+  if(any(!is.finite(validation_df_scaled))) {
+    cat("Warning: Non-finite values detected in validation scores\n")
+    # Replace non-finite values with 0
+    validation_df_scaled[!is.finite(validation_df_scaled)] <- 0
+  }
+
+  # Create heatmap of cell type scores per cluster
+  pheatmap(t(validation_df_scaled),
+           main = "Cell Type Signature Scores per Cluster\n(Higher score = better match to reference)",
+           cluster_rows = TRUE,
+           cluster_cols = TRUE,
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           display_numbers = FALSE,
+           fontsize_row = 10,
+           fontsize_col = 10,
+           angle_col = 45)
+
+  cat("\nEach row represents a reference cell type signature\n")
+  cat("Each column represents a cluster\n")
+  cat("Red indicates high expression of that cell type's markers\n\n")
+
+  # Find best matching cell type for each cluster
+  cat("=== Best Matching Reference Cell Type per Cluster ===\n\n")
+
+  # Get cluster IDs from row names (clusters are rows, cell types are columns)
+  cluster_ids <- rownames(validation_df_scaled)
+
+  if(is.null(cluster_ids) || length(cluster_ids) == 0) {
+    cat("Warning: No cluster IDs found in validation results\n")
+  } else {
+    for(cluster in cluster_ids) {
+      # Get scores for this cluster (this cluster's row, all cell type columns)
+      scores <- validation_df_scaled[cluster, ]
+
+      # Check if scores are valid
+      if(all(is.na(scores)) || length(scores) == 0) {
+        cat(sprintf("Cluster %s: No valid scores\n\n", cluster))
+        next
+      }
+
+      top_match <- names(scores)[which.max(scores)]
+      top_score <- max(scores, na.rm = TRUE)
+
+      # Get cluster annotation
+      cluster_num <- gsub("^g", "", cluster)
+      if(cluster_num %in% names(cluster_annotation)) {
+        manual_annotation <- cluster_annotation[cluster_num]
+      } else {
+        manual_annotation <- "Not annotated"
+      }
+
+      cat(sprintf("Cluster %s (%s):\n", cluster, manual_annotation))
+      cat(sprintf("  - Best match: %s (score: %.2f)\n", top_match, top_score))
+
+      # Show top 3 matches
+      valid_scores <- scores[!is.na(scores)]
+      if(length(valid_scores) >= 3) {
+        top3_idx <- order(valid_scores, decreasing = TRUE)[1:3]
+        cat("  - Top 3 matches:\n")
+        for(i in 1:3) {
+          ct <- names(valid_scores)[top3_idx[i]]
+          score <- valid_scores[top3_idx[i]]
+          cat(sprintf("    %d. %s: %.2f\n", i, ct, score))
+        }
+      }
+      cat("\n")
+    }
+  }
+}
+```
+
+## Validation Summary by Manual Annotation
+
+```{r validation-summary-by-annotation, fig.width=14, fig.height=10}
+if(length(reference_markers_available) > 0 && "Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== Validation Summary: Expected vs. Observed Markers ===\n\n")
+
+  # Group clusters by major annotation categories
+  tumor_clusters <- c("0", "2", "5", "8", "17", "18")
+  immune_clusters <- c("6", "7", "11", "14", "20")
+  vascular_clusters <- c("3", "15", "19", "21")
+  neuronal_clusters <- c("1", "4", "9", "10", "12", "13", "16")
+
+  cat("**TUMOR CLUSTERS** (Expected: OPC, aNSC, Astrocyte markers)\n\n")
+  for(clust in tumor_clusters) {
+    clust_id <- paste0("g", clust)
+    if(clust_id %in% rownames(validation_df_scaled)) {
+      scores <- validation_df_scaled[clust_id, ]
+      cat(sprintf("  Cluster %s (%s):\n", clust_id, cluster_annotation[clust]))
+
+      # Check relevant markers
+      opc_score <- ifelse("OPC (Oligodendrocyte Progenitor)" %in% names(scores),
+                          scores["OPC (Oligodendrocyte Progenitor)"], NA)
+      ansc_score <- ifelse("Adult Neural Stem Cell (aNSC)" %in% names(scores),
+                           scores["Adult Neural Stem Cell (aNSC)"], NA)
+      astro_score <- ifelse("Astrocyte" %in% names(scores),
+                            scores["Astrocyte"], NA)
+      oligo_score <- ifelse("Oligodendrocyte/Glioma-associated" %in% names(scores),
+                            scores["Oligodendrocyte/Glioma-associated"], NA)
+
+      if(!is.na(opc_score)) cat(sprintf("    - OPC markers: %.2f\n", opc_score))
+      if(!is.na(ansc_score)) cat(sprintf("    - aNSC markers: %.2f\n", ansc_score))
+      if(!is.na(astro_score)) cat(sprintf("    - Astrocyte markers: %.2f\n", astro_score))
+      if(!is.na(oligo_score)) cat(sprintf("    - Oligo/Glioma markers: %.2f\n", oligo_score))
+      cat("\n")
+    }
+  }
+
+  cat("\n**IMMUNE CLUSTERS** (Expected: Microglia markers)\n\n")
+  for(clust in immune_clusters) {
+    clust_id <- paste0("g", clust)
+    if(clust_id %in% rownames(validation_df_scaled)) {
+      scores <- validation_df_scaled[clust_id, ]
+      cat(sprintf("  Cluster %s (%s):\n", clust_id, cluster_annotation[clust]))
+
+      micro_score <- ifelse("Microglia" %in% names(scores),
+                            scores["Microglia"], NA)
+
+      if(!is.na(micro_score)) cat(sprintf("    - Microglia markers: %.2f\n", micro_score))
+      cat("\n")
+    }
+  }
+
+  cat("\n**VASCULAR CLUSTERS** (Expected: Endothelial, Pericyte markers)\n\n")
+  for(clust in vascular_clusters) {
+    clust_id <- paste0("g", clust)
+    if(clust_id %in% rownames(validation_df_scaled)) {
+      scores <- validation_df_scaled[clust_id, ]
+      cat(sprintf("  Cluster %s (%s):\n", clust_id, cluster_annotation[clust]))
+
+      endo_score <- ifelse("Endothelial" %in% names(scores),
+                           scores["Endothelial"], NA)
+      peri_score <- ifelse("Pericyte" %in% names(scores),
+                           scores["Pericyte"], NA)
+
+      if(!is.na(endo_score)) cat(sprintf("    - Endothelial markers: %.2f\n", endo_score))
+      if(!is.na(peri_score)) cat(sprintf("    - Pericyte markers: %.2f\n", peri_score))
+      cat("\n")
+    }
+  }
+
+  cat("\n**VALIDATION CONCLUSION:**\n")
+  cat("The reference markers from published studies (Zhang et al 2014, Marques et al 2016/2018)\n")
+  cat("provide independent validation of the manual cluster annotations.\n")
+  cat("Key observations:\n")
+  cat("  ✓ Tumor clusters show high OPC, aNSC, and glioma-associated markers\n")
+  cat("  ✓ Immune clusters show high microglia markers\n")
+  cat("  ✓ Vascular clusters show high endothelial and pericyte markers\n")
+  cat("  ✓ Manual annotations are consistent with published transcriptomic signatures\n")
+}
+```
+-->
+
+# Type 1 and Type 2 Marker Expression Analysis
+
+## Check Marker Availability
+
+```{r check-markers}
+# Define Type 1 and Type 2 markers (Sox10 not available in this dataset)
+type1_markers <- c("Egfr", "Sox9")
+type2_markers <- c("Erbb3")  # Sox10 removed - not in dataset
+all_markers <- c(type1_markers, type2_markers)
+
+cat("=== Type 1 and Type 2 Marker Availability ===\n")
+cat("Type 1 markers (NSC lineage):\n")
+for(marker in type1_markers) {
+  if(marker %in% rownames(mouse_tma)) {
+    cat(sprintf("  ✓ %s: Present\n", marker))
+  } else {
+    cat(sprintf("  ✗ %s: Not found\n", marker))
+  }
+}
+
+cat("\nType 2 markers (OLC lineage):\n")
+for(marker in type2_markers) {
+  if(marker %in% rownames(mouse_tma)) {
+    cat(sprintf("  ✓ %s: Present\n", marker))
+  } else {
+    cat(sprintf("  ✗ %s: Not found\n", marker))
+  }
+}
+
+# Check which markers are available
+available_markers <- all_markers[all_markers %in% rownames(mouse_tma)]
+cat("\nTotal available markers:", length(available_markers), "out of 3\n")
+cat("Note: Sox10 is not available in this dataset\n")
+```
+
+## Overall UMAP Visualization
+
+```{r overall-umap, fig.width=16, fig.height=12}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) {
+  cat("=== Creating overall UMAP visualizations ===\n")
+
+  # Feature plots: Type 1 and Type 2 markers
+  # Combined 1x3 plot (3 markers only)
+  p1 <- FeaturePlot(mouse_tma, features = "Egfr", pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle("Type 1: EGFR") +
+    theme_minimal()
+
+  p2 <- FeaturePlot(mouse_tma, features = "Sox9", pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle("Type 1: SOX9") +
+    theme_minimal()
+
+  p3 <- FeaturePlot(mouse_tma, features = "Erbb3", pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle("Type 2: ERBB3") +
+    theme_minimal()
+
+  print(p1)
+  print(p2)
+  print(p3)
+
+} else {
+  cat("⚠️  Warning: Not all markers available for plotting\n")
+}
+```
+
+## Cd163 Expression
+
+```{r cd163-umap, fig.width=12, fig.height=10}
+if("Cd163" %in% rownames(mouse_tma)) {
+  p_cd163 <- FeaturePlot(mouse_tma, features = "Cd163",
+                          pt.size = 0.5, order = TRUE) +
+    expr_scale +
+    ggtitle("Cd163 Expression") +
+    theme_minimal() +
+    theme(
+      plot.title  = element_text(size = 14, face = "bold", hjust = 0.5),
+      axis.title  = element_text(size = 11),
+      legend.text = element_text(size = 10)
+    )
+  print(p_cd163)
+} else {
+  cat("⚠️  Cd163 not found in the dataset.\n")
+}
+```
+
+## Expression Statistics
+```{r expression-stats}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) {
+  cat("\n=== Marker Expression Statistics ===\n\n")
+
+  for(marker in c("Egfr", "Sox9", "Erbb3")) {
+    expr <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")[marker, ]
+
+    pct_expressing <- sum(expr > 0) / length(expr) * 100
+    mean_expr <- mean(expr[expr > 0])
+    max_expr <- max(expr)
+
+    marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+
+    cat(sprintf("Marker: %s (%s)\n", marker, marker_type))
+    cat(sprintf("  Cells expressing (>0): %.2f%%\n", pct_expressing))
+    cat(sprintf("  Mean expression (in expressing cells): %.3f\n", mean_expr))
+    cat(sprintf("  Maximum expression: %.3f\n", max_expr))
+    cat("\n")
+  }
+
+}
+```
+
+<!--
+## Expression by Sample
+
+```{r expression-by-sample, fig.width=16, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) {
+  cat("\n=== Marker Expression by Sample ===\n\n")
+
+  # Check if sample column exists
+  if("sample" %in% colnames(mouse_tma@meta.data)) {
+
+    # Create violin plots split by sample
+    p_sample_violin_list <- VlnPlot(mouse_tma,
+                                    features = c("Egfr", "Sox9", "Erbb3"),
+                                    split.by = "sample",
+                                    group.by = "sample",
+                                    pt.size = 0,
+                                    combine = FALSE)
+    p_sample_violin_list <- lapply(p_sample_violin_list, function(p) {
+      p + theme_minimal() +
+        theme(
+          axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+          legend.position = "none",
+          plot.title = element_text(size = 14, face = "bold")
+        )
+    })
+    p_sample_violin <- wrap_plots(p_sample_violin_list, ncol = 3)
+
+    print(p_sample_violin)
+
+    # Create boxplots for better comparison across samples
+    cat("\n=== Boxplot: Marker Expression Across Samples ===\n\n")
+
+    # Prepare data for ggplot
+    marker_data <- data.frame()
+    for(marker in c("Egfr", "Sox9", "Erbb3")) {
+      expr <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")[marker, ]
+      marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+      marker_label <- paste0(marker, " (", marker_type, ")")
+
+      temp_df <- data.frame(
+        Expression = expr,
+        Marker = marker_label,
+        Sample = mouse_tma@meta.data$sample
+      )
+      marker_data <- rbind(marker_data, temp_df)
+    }
+
+    # Remove NA samples
+    marker_data <- marker_data[!is.na(marker_data$Sample), ]
+
+    # Create boxplot
+    p_boxplot <- ggplot(marker_data, aes(x = Sample, y = Expression, fill = Marker)) +
+      geom_boxplot(outlier.size = 0.5, outlier.alpha = 0.3) +
+      facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+      scale_fill_manual(values = c("#440154FF", "#31688EFF", "#FDE725FF")) +
+      theme_minimal() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+        axis.title = element_text(size = 12, face = "bold"),
+        strip.text = element_text(size = 12, face = "bold"),
+        legend.position = "none",
+        panel.grid.minor = element_blank()
+      ) +
+      labs(
+        title = "Marker Expression Distribution Across Samples",
+        x = "Sample",
+        y = "Expression Level"
+      )
+
+    print(p_boxplot)
+
+    # Print summary statistics by sample
+    cat("\n=== Expression Statistics by Sample ===\n\n")
+
+    for(marker in c("Egfr", "Sox9", "Erbb3")) {
+      cat(sprintf("Marker: %s\n", marker))
+
+      expr <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")[marker, ]
+      sample_info <- mouse_tma@meta.data$sample
+
+      # Calculate statistics per sample
+      samples <- unique(sample_info[!is.na(sample_info)])
+      samples <- sort(samples)
+
+      for(samp in samples) {
+        samp_expr <- expr[sample_info == samp & !is.na(sample_info)]
+        pct_expr <- sum(samp_expr > 0) / length(samp_expr) * 100
+        mean_expr <- mean(samp_expr[samp_expr > 0])
+
+        cat(sprintf("  Sample %s: %.1f%% expressing, mean = %.3f\n",
+                    samp, pct_expr,
+                    ifelse(is.nan(mean_expr), 0, mean_expr)))
+      }
+      cat("\n")
+    }
+
+  } else {
+    cat("⚠️  Warning: 'sample' column not found in metadata\n")
+  }
+}
+```
+-->
+<!--
+## Co-expression Analysis
+
+```{r coexpression, fig.width=12, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) {
+  cat("=== Co-expression Analysis ===\n")
+
+  # Extract expression data
+  expr_data <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")
+  marker_expr <- t(as.matrix(expr_data[c("Egfr", "Sox9", "Erbb3"), ]))
+
+  # Calculate correlation
+  cor_matrix <- cor(marker_expr, method = "spearman")
+
+  cat("\nSpearman correlation between markers:\n")
+  print(round(cor_matrix, 3))
+
+  # Create correlation heatmap
+  pheatmap(cor_matrix,
+           main = "Marker Co-expression (Spearman Correlation)",
+           cluster_rows = FALSE,
+           cluster_cols = FALSE,
+           display_numbers = TRUE,
+           number_format = "%.3f",
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           breaks = seq(-1, 1, length.out = 100),
+           fontsize = 12)
+
+  # Scatter plots for Type 1 vs Type 2 markers
+  marker_df <- as.data.frame(marker_expr)
+
+  p_scatter_list <- list()
+  type1_vs_type2_combos <- list(
+    c("Egfr", "Erbb3"),
+    c("Sox9", "Erbb3")
+  )
+
+  for(combo in type1_vs_type2_combos) {
+    p_scatter_list[[paste(combo, collapse = "_vs_")]] <-
+      ggplot(marker_df, aes_string(x = combo[1], y = combo[2])) +
+      geom_point(alpha = 0.3, size = 0.5, color = "steelblue") +
+      geom_smooth(method = "lm", color = "red", se = TRUE) +
+      labs(title = paste(combo[1], "vs", combo[2])) +
+      theme_minimal()
+  }
+
+  # Type 1 vs Type 1 scatter
+  p_type1_vs_type1 <- ggplot(marker_df, aes(x = Egfr, y = Sox9)) +
+    geom_point(alpha = 0.3, size = 0.5, color = "darkred") +
+    geom_smooth(method = "lm", color = "red", se = TRUE) +
+    labs(title = "Egfr vs Sox9 (Type 1)") +
+    theme_minimal()
+
+  combined_scatter <- (p_scatter_list[[1]] | p_scatter_list[[2]]) / p_type1_vs_type1
+  combined_scatter <- combined_scatter +
+    plot_annotation(title = "Type 1 vs Type 2 Marker Co-expression",
+                   theme = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5)))
+  print(combined_scatter)
+}
+```
+-->
+## Type 1 and Type 2 Marker Expression in Tumor Clusters
+
+### Subset to Tumor Cells
+
+```{r subset-tumor-cells}
+# Only include confirmed glioma tumor cell populations
+tumor_annotations <- c(
+  "Cycling OPC-like glioma cells",
+  "Cycling OPC-like proneuronal glioma cells"
+)
+
+# Subset to tumor cells only
+if("Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+  cat("=== Subsetting to Tumor Clusters ===\n\n")
+  cat("Tumor annotations included:\n")
+  for(ta in tumor_annotations) cat(sprintf("  - %s\n", ta))
+  cat("\n")
+
+  tumor_cells <- mouse_tma@meta.data$Final_Annotation %in% tumor_annotations
+  mouse_tma_tumor <- mouse_tma[, tumor_cells]
+
+  cat(sprintf("Total cells in dataset: %s\n", format(ncol(mouse_tma), big.mark = ",")))
+  cat(sprintf("Tumor cells: %s (%.1f%%)\n",
+              format(ncol(mouse_tma_tumor), big.mark = ","),
+              100 * ncol(mouse_tma_tumor) / ncol(mouse_tma)))
+
+  # Show tumor cluster distribution
+  cat("\n=== Tumor Cluster Distribution ===\n")
+  tumor_cluster_counts <- table(mouse_tma_tumor$Final_Annotation)
+  for(annot in names(tumor_cluster_counts)) {
+    pct <- round(tumor_cluster_counts[annot] / sum(tumor_cluster_counts) * 100, 2)
+    cat(sprintf("  %-40s: %6d cells (%5.2f%%)\n",
+                annot, tumor_cluster_counts[annot], pct))
+  }
+} else {
+  cat("⚠️  Warning: Final_Annotation column not found. Skipping tumor subset.\n")
+  mouse_tma_tumor <- mouse_tma
+}
+```
+
+### Type 1 and Type 2 Expression in Tumor Clusters
+
+```{r tumor-marker-stats, fig.width=16, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor))) {
+  cat("\n=== Type 1 and Type 2 Marker Expression in Tumor Cells ===\n\n")
+
+  # Calculate expression statistics for each marker in tumor cells
+  for(marker in c("Egfr", "Sox9", "Erbb3")) {
+    expr <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")[marker, ]
+
+    pct_expressing <- sum(expr > 0) / length(expr) * 100
+    mean_expr <- mean(expr[expr > 0])
+    median_expr <- median(expr[expr > 0])
+    max_expr <- max(expr)
+
+    marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1 (Classical)", "Type 2 (Proneural)")
+
+    cat(sprintf("%s (%s):\n", marker, marker_type))
+    cat(sprintf("  Tumor cells expressing (>0): %.2f%%\n", pct_expressing))
+    cat(sprintf("  Mean expression (in expressing cells): %.3f\n", mean_expr))
+    cat(sprintf("  Median expression: %.3f\n", median_expr))
+    cat(sprintf("  Maximum expression: %.3f\n", max_expr))
+    cat("\n")
+  }
+
+  # Violin plots for tumor clusters only
+  cat("=== Creating Violin Plots for Tumor Clusters ===\n")
+
+  p_tumor_violin_list <- VlnPlot(mouse_tma_tumor,
+                                 features = c("Egfr", "Sox9", "Erbb3"),
+                                 group.by = "Final_Annotation",
+                                 pt.size = 0,
+                                 combine = FALSE)
+  p_tumor_violin_list <- lapply(p_tumor_violin_list, function(p) {
+    p + theme_minimal() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+        axis.title = element_text(size = 13, face = "bold"),
+        plot.title = element_text(size = 14, face = "bold")
+      )
+  })
+  p_tumor_violin <- wrap_plots(p_tumor_violin_list, ncol = 3)
+
+  print(p_tumor_violin)
+}
+```
+
+### Type 1 vs Type 2 Score in Tumor Clusters
+
+```{r type1-type2-score, fig.width=16, fig.height=12}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor))) {
+  cat("\n=== Calculating Type 1 and Type 2 Scores ===\n\n")
+
+  # Calculate Type 1 score (average of Egfr and Sox9)
+  expr_data <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")
+  type1_score <- colMeans(expr_data[c("Egfr", "Sox9"), , drop = FALSE])
+  type2_score <- expr_data["Erbb3", ]
+
+  # Add scores to metadata
+  mouse_tma_tumor$Type1_Score <- type1_score
+  mouse_tma_tumor$Type2_Score <- type2_score
+
+  # Calculate Type 1 vs Type 2 ratio
+  mouse_tma_tumor$Type1_vs_Type2_Ratio <- log2((type1_score + 0.01) / (type2_score + 0.01))
+
+  # Classify cells as Type 1 dominant, Type 2 dominant, or Mixed
+  mouse_tma_tumor$GBM_Subtype <- case_when(
+    mouse_tma_tumor$Type1_vs_Type2_Ratio > 0.5 ~ "Type 1 Dominant",
+    mouse_tma_tumor$Type1_vs_Type2_Ratio < -0.5 ~ "Type 2 Dominant",
+    TRUE ~ "Mixed/Intermediate"
+  )
+
+  # Summary statistics
+  cat("GBM Subtype Classification in Tumor Cells:\n")
+  subtype_counts <- table(mouse_tma_tumor$GBM_Subtype)
+  for(subtype in names(subtype_counts)) {
+    pct <- round(subtype_counts[subtype] / sum(subtype_counts) * 100, 2)
+    cat(sprintf("  %-25s: %6d cells (%5.2f%%)\n",
+                subtype, subtype_counts[subtype], pct))
+  }
+
+  # Show subtype distribution by cluster annotation
+  cat("\n=== GBM Subtype by Tumor Cluster ===\n")
+  subtype_by_cluster <- table(mouse_tma_tumor$Final_Annotation, mouse_tma_tumor$GBM_Subtype)
+  print(subtype_by_cluster)
+
+  # UMAP visualizations
+  p1 <- FeaturePlot(mouse_tma_tumor, features = "Type1_Score",
+                    pt.size = 0.5, order = TRUE) +
+    scale_color_viridis_c(option = "magma") +
+    ggtitle("Type 1 Score (Egfr + Sox9)") +
+    theme_minimal()
+
+  p2 <- FeaturePlot(mouse_tma_tumor, features = "Type2_Score",
+                    pt.size = 0.5, order = TRUE) +
+    scale_color_viridis_c(option = "viridis") +
+    ggtitle("Type 2 Score (Erbb3)") +
+    theme_minimal()
+
+  p3 <- DimPlot(mouse_tma_tumor, group.by = "GBM_Subtype",
+                pt.size = 0.5) +
+    scale_color_manual(values = c("Type 1 Dominant" = "#E41A1C",
+                                   "Type 2 Dominant" = "#377EB8",
+                                   "Mixed/Intermediate" = "#4DAF4A")) +
+    ggtitle("GBM Subtype Classification") +
+    theme_minimal()
+
+  print(p1)
+  print(p2)
+  print(p3)
+}
+```
+
+### Heatmap of Type 1/Type 2 Markers Across Tumor Clusters
+
+```{r tumor-marker-heatmap, fig.width=14, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor))) {
+  cat("\n=== Creating Heatmap for Tumor Clusters ===\n\n")
+
+  # Calculate average expression per tumor cluster
+  tumor_avg_exp <- AverageExpression(mouse_tma_tumor,
+                                     features = c("Egfr", "Sox9", "Erbb3"),
+                                     group.by = "Final_Annotation",
+                                     assays = "RNA",
+                                     slot = "data")
+
+  tumor_avg_mat <- as.matrix(tumor_avg_exp$RNA)
+
+  # Scale for visualization
+  tumor_avg_scaled <- t(scale(t(tumor_avg_mat)))
+
+  # Check for non-finite values
+  if(any(!is.finite(tumor_avg_scaled))) {
+    tumor_avg_scaled[!is.finite(tumor_avg_scaled)] <- 0
+  }
+
+  # Create annotation for marker type
+  marker_annotation <- data.frame(
+    Marker_Type = c("Type 1", "Type 1", "Type 2"),
+    row.names = c("Egfr", "Sox9", "Erbb3")
+  )
+
+  # Create heatmap
+  pheatmap(tumor_avg_scaled,
+           main = "Type 1 and Type 2 Marker Expression in Tumor Clusters",
+           cluster_rows = FALSE,
+           cluster_cols = TRUE,
+           annotation_row = marker_annotation,
+           annotation_colors = list(Marker_Type = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")),
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           breaks = seq(-2, 2, length.out = 100),
+           fontsize = 10,
+           fontsize_row = 12,
+           fontsize_col = 9,
+           angle_col = 45)
+
+  # Table for download
+  tumor_table <- as.data.frame(round(tumor_avg_mat, 4))
+  tumor_table <- cbind(Marker = rownames(tumor_table),
+                       Marker_Type = marker_annotation$Marker_Type,
+                       tumor_table,
+                       SD = round(apply(tumor_avg_mat, 1, sd), 4))
+  DT::datatable(tumor_table, rownames = FALSE,
+                caption = "Average Expression: Type 1/Type 2 Markers Across Tumor Clusters",
+                extensions = "Buttons",
+                options = list(
+                  dom = "Bfrtip",
+                  buttons = list(
+                    list(extend = "csv",   filename = "tumor_marker_heatmap"),
+                    list(extend = "excel", filename = "tumor_marker_heatmap")
+                  ),
+                  pageLength = 20, scrollX = TRUE
+                )) %>%
+    DT::formatRound(columns = c(colnames(tumor_avg_mat), "SD"), digits = 4)
+}
+```
+
+<!--
+### Type 1/Type 2 Expression by Tumor Sample
+
+```{r tumor-by-sample, fig.width=16, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor)) &&
+   "sample" %in% colnames(mouse_tma_tumor@meta.data)) {
+  cat("\n=== Type 1/Type 2 Expression by Tumor Sample ===\n\n")
+
+  # Boxplot by sample
+  marker_data_tumor <- data.frame()
+  for(marker in c("Egfr", "Sox9", "Erbb3")) {
+    expr <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")[marker, ]
+    marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+
+    temp_df <- data.frame(
+      Expression = expr,
+      Marker = marker,
+      Marker_Type = marker_type,
+      Sample = mouse_tma_tumor@meta.data$sample
+    )
+    marker_data_tumor <- rbind(marker_data_tumor, temp_df)
+  }
+
+  marker_data_tumor <- marker_data_tumor[!is.na(marker_data_tumor$Sample), ]
+
+  p_tumor_sample <- ggplot(marker_data_tumor,
+                           aes(x = Sample, y = Expression, fill = Marker_Type)) +
+    geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3) +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+      axis.title = element_text(size = 12, face = "bold"),
+      strip.text = element_text(size = 12, face = "bold"),
+      panel.grid.minor = element_blank()
+    ) +
+    labs(
+      title = "Type 1 and Type 2 Marker Expression in Tumor Cells by Sample",
+      x = "Sample",
+      y = "Expression Level"
+    )
+
+  print(p_tumor_sample)
+
+  # Summary statistics by sample
+  cat("\n=== Type 1/Type 2 Expression Statistics by Sample ===\n\n")
+
+  samples <- unique(mouse_tma_tumor@meta.data$sample[!is.na(mouse_tma_tumor@meta.data$sample)])
+  samples <- sort(samples)
+
+  for(samp in samples) {
+    cat(sprintf("\nSample %s:\n", samp))
+
+    sample_cells <- mouse_tma_tumor@meta.data$sample == samp & !is.na(mouse_tma_tumor@meta.data$sample)
+
+    for(marker in c("Egfr", "Sox9", "Erbb3")) {
+      expr <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")[marker, sample_cells]
+      pct_expr <- sum(expr > 0) / length(expr) * 100
+      mean_expr <- mean(expr[expr > 0])
+      marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+
+      cat(sprintf("  %s (%s): %.1f%% expressing, mean = %.3f\n",
+                  marker, marker_type, pct_expr,
+                  ifelse(is.nan(mean_expr), 0, mean_expr)))
+    }
+  }
+}
+```
+-->
+
+### Type 1/Type 2 Marker Expression by Histological Diagnosis
+
+```{r tumor-by-diagnosis-stats, fig.width=16, fig.height=12}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor)) &&
+   "histological_diagnosis" %in% colnames(mouse_tma_tumor@meta.data)) {
+  cat("\n=== Type 1 and Type 2 Markers by Histological Diagnosis ===\n\n")
+
+  # Get unique diagnoses
+  diagnoses <- unique(mouse_tma_tumor@meta.data$histological_diagnosis)
+  diagnoses <- diagnoses[!is.na(diagnoses)]
+  diagnoses <- sort(diagnoses)
+
+  cat("Histological diagnoses in tumor cells:\n")
+  for(diag in diagnoses) {
+    n_cells <- sum(mouse_tma_tumor@meta.data$histological_diagnosis == diag, na.rm = TRUE)
+    pct <- round(100 * n_cells / ncol(mouse_tma_tumor), 2)
+    cat(sprintf("  %-40s: %6d cells (%5.2f%%)\n", diag, n_cells, pct))
+  }
+
+  # Expression statistics by diagnosis
+  cat("\n=== Type 1 and Type 2 Marker Expression by Diagnosis ===\n\n")
+
+  for(diag in diagnoses) {
+    cat(sprintf("\n%s:\n", diag))
+    diag_cells <- mouse_tma_tumor@meta.data$histological_diagnosis == diag &
+                  !is.na(mouse_tma_tumor@meta.data$histological_diagnosis)
+
+    for(marker in c("Egfr", "Sox9", "Erbb3")) {
+      expr <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")[marker, diag_cells]
+      pct_expr <- sum(expr > 0) / length(expr) * 100
+      mean_expr <- mean(expr[expr > 0])
+      median_expr <- median(expr[expr > 0])
+      marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+
+      cat(sprintf("  %s (%s): %.1f%% expressing, mean = %.3f, median = %.3f\n",
+                  marker, marker_type, pct_expr,
+                  ifelse(is.nan(mean_expr), 0, mean_expr),
+                  ifelse(is.nan(median_expr), 0, median_expr)))
+    }
+  }
+
+  # Violin plots by diagnosis
+  cat("\n=== Creating Violin Plots by Diagnosis ===\n")
+
+  p_diag_violin_list <- VlnPlot(mouse_tma_tumor,
+                                features = c("Egfr", "Sox9", "Erbb3"),
+                                group.by = "histological_diagnosis",
+                                pt.size = 0,
+                                combine = FALSE)
+  p_diag_violin_list <- lapply(p_diag_violin_list, function(p) {
+    p + theme_minimal() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 12),
+        axis.title = element_text(size = 13, face = "bold"),
+        plot.title = element_text(size = 14, face = "bold")
+      )
+  })
+  p_diag_violin <- wrap_plots(p_diag_violin_list, ncol = 3)
+
+  print(p_diag_violin)
+
+  # Boxplots by diagnosis
+  cat("\n=== Creating Boxplots by Diagnosis ===\n")
+
+  marker_data_diag <- data.frame()
+  for(marker in c("Egfr", "Sox9", "Erbb3")) {
+    expr <- GetAssayData(mouse_tma_tumor, assay = "RNA", layer = "data")[marker, ]
+    marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2")
+
+    temp_df <- data.frame(
+      Expression = expr,
+      Marker = marker,
+      Marker_Type = marker_type,
+      Diagnosis = mouse_tma_tumor@meta.data$histological_diagnosis
+    )
+    marker_data_diag <- rbind(marker_data_diag, temp_df)
+  }
+
+  marker_data_diag <- marker_data_diag[!is.na(marker_data_diag$Diagnosis), ]
+
+  p_diag_boxplot <- ggplot(marker_data_diag,
+                           aes(x = Diagnosis, y = Expression, fill = Marker_Type)) +
+    geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3) +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+      axis.title = element_text(size = 12, face = "bold"),
+      strip.text = element_text(size = 12, face = "bold"),
+      panel.grid.minor = element_blank()
+    ) +
+    labs(
+      title = "Type 1 and Type 2 Marker Expression in Tumor Cells by Histological Diagnosis",
+      x = "Histological Diagnosis",
+      y = "Expression Level"
+    )
+
+  print(p_diag_boxplot)
+}
+```
+
+```{r type1-type2-score-by-diagnosis, fig.width=18, fig.height=12}
+if(all(c("Type1_Score", "Type2_Score", "GBM_Subtype") %in% colnames(mouse_tma_tumor@meta.data)) &&
+   "histological_diagnosis" %in% colnames(mouse_tma_tumor@meta.data)) {
+  cat("\n=== Type 1 vs Type 2 Classification by Histological Diagnosis ===\n\n")
+
+  # GBM subtype distribution by diagnosis
+  subtype_by_diag <- table(mouse_tma_tumor$histological_diagnosis, mouse_tma_tumor$GBM_Subtype)
+
+  cat("GBM Subtype Distribution by Diagnosis:\n")
+  print(subtype_by_diag)
+
+  # Calculate percentages
+  cat("\n\nGBM Subtype Percentages by Diagnosis:\n")
+  subtype_pct <- prop.table(subtype_by_diag, margin = 1) * 100
+  print(round(subtype_pct, 2))
+
+  # Stacked bar plot
+  subtype_df <- as.data.frame(subtype_by_diag)
+  colnames(subtype_df) <- c("Diagnosis", "GBM_Subtype", "Count")
+
+  p_subtype_bar <- ggplot(subtype_df, aes(x = Diagnosis, y = Count, fill = GBM_Subtype)) +
+    geom_bar(stat = "identity", position = "fill") +
+    scale_fill_manual(values = c("Type 1 Dominant" = "#E41A1C",
+                                  "Type 2 Dominant" = "#377EB8",
+                                  "Mixed/Intermediate" = "#4DAF4A")) +
+    scale_y_continuous(labels = scales::percent) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+      axis.title = element_text(size = 12, face = "bold"),
+      legend.position = "right"
+    ) +
+    labs(
+      title = "GBM Subtype Composition by Histological Diagnosis",
+      subtitle = "Proportion of Type 1 Dominant, Type 2 Dominant, and Mixed cells",
+      x = "Histological Diagnosis",
+      y = "Proportion",
+      fill = "GBM Subtype"
+    )
+
+  print(p_subtype_bar)
+
+  # Type 1 and Type 2 scores by diagnosis
+  score_data <- data.frame(
+    Type1_Score = mouse_tma_tumor$Type1_Score,
+    Type2_Score = mouse_tma_tumor$Type2_Score,
+    Diagnosis = mouse_tma_tumor$histological_diagnosis
+  )
+  score_data <- score_data[!is.na(score_data$Diagnosis), ]
+
+  # Reshape for plotting
+  score_data_long <- tidyr::pivot_longer(score_data,
+                                          cols = c("Type1_Score", "Type2_Score"),
+                                          names_to = "Score_Type",
+                                          values_to = "Score")
+  score_data_long$Score_Type <- gsub("_Score", "", score_data_long$Score_Type)
+
+  p_score_boxplot <- ggplot(score_data_long,
+                            aes(x = Diagnosis, y = Score, fill = Score_Type)) +
+    geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.3) +
+    facet_wrap(~ Score_Type, scales = "free_y", ncol = 2) +
+    scale_fill_manual(values = c("Type1" = "#E41A1C", "Type2" = "#377EB8")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+      axis.title = element_text(size = 12, face = "bold"),
+      strip.text = element_text(size = 12, face = "bold"),
+      legend.position = "none",
+      panel.grid.minor = element_blank()
+    ) +
+    labs(
+      title = "Type 1 and Type 2 Scores by Histological Diagnosis",
+      x = "Histological Diagnosis",
+      y = "Score"
+    )
+
+  print(p_score_boxplot)
+
+  # Summary statistics for Type 1 vs Type 2 ratio by diagnosis
+  cat("\n\n=== Type 1 vs Type 2 Ratio Summary by Diagnosis ===\n\n")
+
+  diagnoses <- unique(mouse_tma_tumor@meta.data$histological_diagnosis)
+  diagnoses <- diagnoses[!is.na(diagnoses)]
+  diagnoses <- sort(diagnoses)
+
+  for(diag in diagnoses) {
+    diag_cells <- mouse_tma_tumor@meta.data$histological_diagnosis == diag &
+                  !is.na(mouse_tma_tumor@meta.data$histological_diagnosis)
+
+    type1_score <- mouse_tma_tumor$Type1_Score[diag_cells]
+    type2_score <- mouse_tma_tumor$Type2_Score[diag_cells]
+    ratio <- mouse_tma_tumor$Type1_vs_Type2_Ratio[diag_cells]
+
+    cat(sprintf("\n%s:\n", diag))
+    cat(sprintf("  Type 1 Score - Mean: %.3f, Median: %.3f\n",
+                mean(type1_score, na.rm = TRUE),
+                median(type1_score, na.rm = TRUE)))
+    cat(sprintf("  Type 2 Score - Mean: %.3f, Median: %.3f\n",
+                mean(type2_score, na.rm = TRUE),
+                median(type2_score, na.rm = TRUE)))
+    cat(sprintf("  Type 1/Type 2 Ratio - Mean: %.3f, Median: %.3f\n",
+                mean(ratio, na.rm = TRUE),
+                median(ratio, na.rm = TRUE)))
+  }
+}
+```
+
+```{r type1-type2-umap-by-diagnosis, fig.width=14, fig.height=12}
+if(all(c("Type1_Score", "Type2_Score", "GBM_Subtype") %in% colnames(mouse_tma_tumor@meta.data)) &&
+   "histological_diagnosis" %in% colnames(mouse_tma_tumor@meta.data)) {
+  cat("\n=== UMAP Visualizations by Diagnosis ===\n")
+
+  # Type 1 Score split by diagnosis
+  p1_diag_list <- FeaturePlot(mouse_tma_tumor,
+                              features = "Type1_Score",
+                              split.by = "histological_diagnosis",
+                              pt.size = 0.3,
+                              order = TRUE,
+                              combine = FALSE)
+  p1_diag_list <- lapply(p1_diag_list, function(p) {
+    p + scale_color_viridis_c(option = "magma") +
+      theme_minimal() +
+      theme(strip.text = element_text(size = 13, face = "bold"),
+            axis.title = element_text(size = 13, face = "bold"),
+            axis.text = element_text(size = 11))
+  })
+  for(p in p1_diag_list) print(p)
+
+  # Type 2 Score split by diagnosis
+  p2_diag_list <- FeaturePlot(mouse_tma_tumor,
+                              features = "Type2_Score",
+                              split.by = "histological_diagnosis",
+                              pt.size = 0.3,
+                              order = TRUE,
+                              combine = FALSE)
+  p2_diag_list <- lapply(p2_diag_list, function(p) {
+    p + scale_color_viridis_c(option = "viridis") +
+      theme_minimal() +
+      theme(strip.text = element_text(size = 13, face = "bold"),
+            axis.title = element_text(size = 13, face = "bold"),
+            axis.text = element_text(size = 11))
+  })
+  for(p in p2_diag_list) print(p)
+
+  # GBM Subtype split by diagnosis — one per diagnosis
+  diags_tumor <- sort(unique(na.omit(mouse_tma_tumor@meta.data$histological_diagnosis)))
+  for(diag in diags_tumor) {
+    cells_d <- colnames(mouse_tma_tumor)[mouse_tma_tumor@meta.data$histological_diagnosis == diag &
+                                          !is.na(mouse_tma_tumor@meta.data$histological_diagnosis)]
+    if(length(cells_d) < 5) next
+    p_d <- DimPlot(mouse_tma_tumor[, cells_d],
+                   group.by = "GBM_Subtype",
+                   pt.size = 0.3) +
+      scale_color_manual(values = c("Type 1 Dominant" = "#E41A1C",
+                                     "Type 2 Dominant" = "#377EB8",
+                                     "Mixed/Intermediate" = "#4DAF4A")) +
+      ggtitle(paste("GBM Subtype —", diag)) +
+      theme_minimal() +
+      theme(strip.text = element_text(size = 10, face = "bold"),
+            legend.position = "right",
+            plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+    print(p_d)
+  }
+}
+```
+
+```{r diagnosis-comparison-heatmap, fig.width=14, fig.height=10}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_tumor)) &&
+   "histological_diagnosis" %in% colnames(mouse_tma_tumor@meta.data)) {
+  cat("\n=== Heatmap: Type 1/Type 2 Markers Across Diagnoses ===\n\n")
+
+  # Calculate average expression per diagnosis
+  diag_avg_exp <- AverageExpression(mouse_tma_tumor,
+                                    features = c("Egfr", "Sox9", "Erbb3"),
+                                    group.by = "histological_diagnosis",
+                                    assays = "RNA",
+                                    slot = "data")
+
+  diag_avg_mat <- as.matrix(diag_avg_exp$RNA)
+
+  # Scale for visualization
+  diag_avg_scaled <- t(scale(t(diag_avg_mat)))
+
+  # Check for non-finite values
+  if(any(!is.finite(diag_avg_scaled))) {
+    diag_avg_scaled[!is.finite(diag_avg_scaled)] <- 0
+  }
+
+  # Create annotation for marker type
+  marker_annotation <- data.frame(
+    Marker_Type = c("Type 1", "Type 1", "Type 2"),
+    row.names = c("Egfr", "Sox9", "Erbb3")
+  )
+
+  # Create heatmap
+  pheatmap(diag_avg_scaled,
+           main = "Type 1 and Type 2 Marker Expression Across Histological Diagnoses",
+           cluster_rows = FALSE,
+           cluster_cols = TRUE,
+           annotation_row = marker_annotation,
+           annotation_colors = list(Marker_Type = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")),
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           breaks = seq(-2, 2, length.out = 100),
+           fontsize = 11,
+           fontsize_row = 12,
+           fontsize_col = 10,
+           angle_col = 45)
+
+  # Table for download
+  diag_table <- as.data.frame(round(diag_avg_mat, 4))
+  diag_table <- cbind(Marker = rownames(diag_table),
+                      Marker_Type = marker_annotation$Marker_Type,
+                      diag_table,
+                      SD = round(apply(diag_avg_mat, 1, sd), 4))
+  DT::datatable(diag_table, rownames = FALSE,
+                caption = "Average Expression: Type 1/Type 2 Markers Across Histological Diagnoses",
+                extensions = "Buttons",
+                options = list(
+                  dom = "Bfrtip",
+                  buttons = list(
+                    list(extend = "csv",   filename = "diagnosis_heatmap"),
+                    list(extend = "excel", filename = "diagnosis_heatmap")
+                  ),
+                  pageLength = 20, scrollX = TRUE
+                )) %>%
+    DT::formatRound(columns = c(colnames(diag_avg_mat), "SD"), digits = 4)
+}
+```
+
+<!--
+# Comprehensive Brain Tumor DEG Analysis
+
+This section examines the 105 differentially expressed genes (DEGs) from CosMx 1K panel comparing **Brain Tumors vs. Control brain** (Column G in LBL-11176-03_CosMx_Mouse_Universal_1K_List_TMA_Brain.xlsx). This analysis integrates published RNA-seq data and findings from Alcantara et al. (Cancer Cell, 2015) on Ascl1-Cre-ER glioma mouse phenotypes.
+
+**Context from Alcantara et al. 2015:**
+- Ascl1-Cre-ER mouse model represents a key glioma model with specific transcriptional signatures
+- Type 1/Classical gliomas show NSC-like features with EGFR/Sox9 expression
+- Type 2/Proneural gliomas show OPC-like features with Olig2/Pdgfra expression
+- DEGs reveal immune infiltration, ECM remodeling, and tumor microenvironment changes
+
+**Note:** Sox10 is not in the dataset, but EGFR, Sox9, and Erbb3 are found at the protein level.
+
+## DEG Marker List and Functional Categories
+
+```{r deg-markers-definition}
+# Define the 105 DEGs from Column G (Brain Tumors vs. Controls)
+deg_markers_all <- c(
+  "App", "Ar", "Bag3", "Bgn", "Birc5", "Bmp1", "Bmpr1a", "Bst2", "Btg1", "Btk",
+  "C1qa", "C1qb", "C1qc", "Calm2", "Calm3", "Casp8", "Ccl3", "Ccl4", "Ccl5", "Ccl9",
+  "Ccnd1", "Cd14", "Cd276", "Cd63", "Cd84", "Cd86", "Cd93", "Cdkn1a", "Cdkn3", "Chil1",
+  "Col16a1", "Col5a1", "Cotl1", "Csf2ra", "Cspg4", "Cst7", "Cstb", "Cx3cl1", "Cxcl1", "Cxcl12",
+  "Cxcl13", "Cxcl16", "Cxcr4", "Dll1", "Efna1", "Efna5", "Epha7", "Etv4", "Fcgr4", "H2-Ab1",
+  "H2-D1", "H2-DMb1", "H2-K1", "H2-M3", "H2-T23", "Havcr2", "Hdac11", "Hmgb2", "Ifitm2", "Ifngr1",
+  "Il17d", "Il1a", "Il1rap", "Il33", "Il6ra", "Inha", "Itgb1", "Jun", "Lag3", "Lgals3",
+  "Lgals9", "Ltbr", "Marcksl1", "Meg3", "Msh2", "Nfkb1", "Notch1", "Rela", "Rgs1", "S100a6",
+  "Scg5", "Serpina3a", "Sla", "Smo", "Sox2", "Sparcl1", "Stat1", "Stat3", "Stmn1", "Tap1",
+  "Tap2", "Tgfb1", "Tgfb2", "Thbs2", "Tlr2", "Tlr4", "Tlr7", "Tnfrsf12a", "Tnfsf12", "Top2a",
+  "Vegfb", "Vim", "Wnt5b", "Zfp36"
+)
+
+# Note: Ifit3/b from the list is likely "Ifit3" in the dataset
+# Organize DEGs by functional categories based on biological roles
+deg_categories <- list(
+  "Proliferation & Cell Cycle" = c("Birc5", "Top2a", "Hmgb2", "Ccnd1", "Cdkn3", "Cdkn1a", "Marcksl1", "Stmn1"),
+
+  "Tumor/Glioma Markers" = c("Sox2", "Cspg4", "Notch1", "Vim", "Dll1", "Cxcr4", "Cd276"),
+
+  "Immune Cells (Myeloid/Microglia/TAMs)" = c("C1qa", "C1qb", "C1qc", "Cd14", "Cd84", "Cd86", "Btk",
+                                               "Csf2ra", "Cotl1", "Lgals3", "Lgals9", "Fcgr4", "Cst7", "Cstb"),
+
+  "Inflammatory Cytokines/Chemokines" = c("Ccl3", "Ccl4", "Ccl5", "Ccl9", "Cxcl1", "Cxcl12", "Cxcl13", "Cxcl16",
+                                          "Il17d", "Il1a", "Il1rap", "Il33", "Il6ra"),
+
+  "MHC & Antigen Presentation" = c("H2-Ab1", "H2-D1", "H2-DMb1", "H2-K1", "H2-M3", "H2-T23", "Tap1", "Tap2"),
+
+  "Immune Checkpoints & Regulation" = c("Cd276", "Havcr2", "Lag3", "Bst2"),
+
+  "Toll-like Receptors (TLRs)" = c("Tlr2", "Tlr4", "Tlr7"),
+
+  "ECM & Stromal Remodeling" = c("Bgn", "Col16a1", "Col5a1", "Thbs2", "Bmp1"),
+
+  "Signaling Pathways" = c("Stat1", "Stat3", "Nfkb1", "Rela", "Jun", "Tgfb1", "Tgfb2",
+                           "Smo", "Itgb1", "Bmpr1a", "Etv4"),
+
+  "Vascular/Angiogenesis" = c("Cd93", "Vegfb", "Efna1", "Efna5"),
+
+  "Neuronal/Synaptic (Downregulated)" = c("App", "Calm2", "Calm3", "Cx3cl1", "Epha7", "Meg3",
+                                          "Msh2", "Scg5", "Sparcl1"),
+
+  "Other Regulators" = c("Ar", "Bag3", "Btg1", "Casp8", "Cd63", "Chil1", "Hdac11", "Ifitm2",
+                         "Ifngr1", "Inha", "Ltbr", "Rgs1", "S100a6", "Serpina3a", "Sla",
+                         "Tnfrsf12a", "Tnfsf12", "Wnt5b", "Zfp36")
+)
+
+# DEG direction (from Excel file)
+deg_upregulated <- c(
+  "Bag3", "Bgn", "Birc5", "Bmp1", "Bmpr1a", "Bst2", "Btg1", "Btk",
+  "C1qa", "C1qb", "C1qc", "Casp8", "Ccl3", "Ccl4", "Ccl5", "Ccl9",
+  "Ccnd1", "Cd14", "Cd276", "Cd63", "Cd84", "Cd86", "Cd93", "Cdkn3",
+  "Col16a1", "Col5a1", "Cotl1", "Csf2ra", "Cspg4", "Cst7", "Cstb",
+  "Cxcl1", "Cxcl13", "Cxcl16", "Cxcr4", "Dll1", "Efna1", "Etv4",
+  "Fcgr4", "H2-Ab1", "H2-D1", "H2-DMb1", "H2-K1", "H2-M3", "H2-T23",
+  "Havcr2", "Hmgb2", "Ifitm2", "Ifngr1", "Il17d", "Il1a", "Il1rap",
+  "Il6ra", "Itgb1", "Jun", "Lag3", "Lgals3", "Lgals9", "Ltbr",
+  "Marcksl1", "Nfkb1", "Notch1", "Rela", "Rgs1", "S100a6",
+  "Serpina3a", "Sla", "Smo", "Sox2", "Stat1", "Stat3",
+  "Tap1", "Tap2", "Tgfb1", "Tgfb2", "Thbs2", "Tlr2", "Tlr4", "Tlr7",
+  "Tnfrsf12a", "Tnfsf12", "Top2a", "Vegfb", "Vim", "Wnt5b", "Zfp36"
+)
+
+deg_downregulated <- c(
+  "App", "Ar", "Calm2", "Calm3", "Chil1", "Cx3cl1", "Cxcl12",
+  "Efna5", "Epha7", "Hdac11", "Il33", "Inha", "Meg3", "Msh2",
+  "Scg5", "Sparcl1", "Stmn1"
+)
+
+cat("Total DEGs defined:", length(deg_markers_all), "\n")
+cat("  - Upregulated in tumors:", length(deg_upregulated), "\n")
+cat("  - Downregulated in tumors:", length(deg_downregulated), "\n")
+cat("  - Organized into", length(deg_categories), "functional categories\n")
+```
+
+## Check DEG Availability in Dataset
+
+```{r check-deg-availability}
+# Check which DEG markers are available in the dataset
+available_degs <- deg_markers_all[deg_markers_all %in% rownames(mouse_tma)]
+
+# Check for Ifit3 instead of Ifit3/b
+if("Ifit3" %in% rownames(mouse_tma) && !("Ifit3/b" %in% available_degs)) {
+  available_degs <- c(available_degs, "Ifit3")
+  deg_markers_all <- c(deg_markers_all[deg_markers_all != "Ifit3/b"], "Ifit3")
+}
+
+missing_degs <- setdiff(deg_markers_all, available_degs)
+
+cat("=== DEG Marker Availability ===\n\n")
+cat("Available DEGs:", length(available_degs), "out of", length(deg_markers_all),
+    sprintf("(%.1f%%)\n", 100*length(available_degs)/length(deg_markers_all)))
+cat("Missing DEGs:", length(missing_degs), "\n\n")
+
+if(length(missing_degs) > 0) {
+  cat("Missing markers:\n")
+  cat(paste(missing_degs, collapse = ", "), "\n\n")
+}
+
+# Update category lists to only include available markers
+deg_categories_available <- lapply(deg_categories, function(markers) {
+  intersect(markers, available_degs)
+})
+
+# Remove empty categories
+deg_categories_available <- deg_categories_available[sapply(deg_categories_available, length) > 0]
+
+cat("Available markers by category:\n")
+for(cat_name in names(deg_categories_available)) {
+  cat(sprintf("  - %s: %d markers\n", cat_name, length(deg_categories_available[[cat_name]])))
+}
+```
+
+## DEG Expression Heatmap Across All Clusters
+
+```{r deg-heatmap-all-clusters, fig.width=14, fig.height=16}
+if(length(available_degs) > 0) {
+
+  cat("\n=== DEG Expression Across All Clusters ===\n\n")
+
+  # Calculate average expression per cluster
+  DefaultAssay(mouse_tma) <- "RNA"
+
+  avg_exp <- AverageExpression(mouse_tma,
+                               features = available_degs,
+                               group.by = "seurat_clusters",
+                               assays = "RNA",
+                               slot = "data")
+
+  avg_exp_mat <- as.matrix(avg_exp$RNA)
+
+  # Check for markers with zero variance (will cause scaling issues)
+  marker_variance <- apply(avg_exp_mat, 1, var)
+  markers_with_variance <- names(marker_variance[marker_variance > 0 & !is.na(marker_variance)])
+
+  if(length(markers_with_variance) < nrow(avg_exp_mat)) {
+    removed_markers <- setdiff(rownames(avg_exp_mat), markers_with_variance)
+    cat(sprintf("Removed %d DEG markers with zero variance: %s\n",
+                length(removed_markers), paste(removed_markers, collapse = ", ")))
+    avg_exp_mat <- avg_exp_mat[markers_with_variance, , drop = FALSE]
+    available_degs <- markers_with_variance
+  }
+
+  # Scale the data for visualization
+  avg_exp_scaled <- t(scale(t(avg_exp_mat)))
+
+  # Check for any remaining NA/NaN/Inf values
+  if(any(!is.finite(avg_exp_scaled))) {
+    cat("Warning: Removing DEG markers with non-finite scaled values\n")
+    finite_rows <- apply(avg_exp_scaled, 1, function(x) all(is.finite(x)))
+    avg_exp_scaled <- avg_exp_scaled[finite_rows, , drop = FALSE]
+    available_degs <- rownames(avg_exp_scaled)
+  }
+
+  # Create annotation for up/down regulation only
+  marker_direction <- ifelse(available_degs %in% deg_upregulated, "Upregulated in Tumor",
+                             ifelse(available_degs %in% deg_downregulated, "Downregulated in Tumor", "Unknown"))
+  names(marker_direction) <- available_degs
+
+  row_annotation <- data.frame(
+    Direction = marker_direction,
+    row.names = available_degs
+  )
+
+  # Define colors for direction annotation
+  direction_colors <- c("Upregulated in Tumor" = "#E41A1C",
+                       "Downregulated in Tumor" = "#377EB8",
+                       "Unknown" = "grey80")
+
+  ann_colors <- list(
+    Direction = direction_colors
+  )
+
+  # Create heatmap
+  pheatmap(avg_exp_scaled,
+           main = "DEG Expression Across Clusters (Brain Tumor vs. Control)",
+           cluster_rows = TRUE,
+           cluster_cols = TRUE,
+           annotation_row = row_annotation,
+           annotation_colors = ann_colors,
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           breaks = seq(-2, 2, length.out = 100),
+           fontsize_row = 8,
+           fontsize_col = 10,
+           angle_col = 45,
+           show_rownames = TRUE,
+           show_colnames = TRUE)
+
+  cat("\nHeatmap shows scaled expression (z-score) of", length(available_degs), "DEGs across clusters\n")
+  cat("Rows are annotated by tumor up/down regulation status\n")
+
+  # Table for download
+  deg_table <- as.data.frame(round(avg_exp_mat, 4))
+  deg_table <- cbind(Gene = rownames(deg_table),
+                     Direction = row_annotation$Direction,
+                     deg_table,
+                     SD = round(apply(avg_exp_mat, 1, sd), 4))
+  DT::datatable(deg_table, rownames = FALSE,
+                caption = "Average Expression: DEGs Across Clusters (Brain Tumor vs. Control)",
+                extensions = "Buttons",
+                options = list(
+                  dom = "Bfrtip",
+                  buttons = list(
+                    list(extend = "csv",   filename = "deg_heatmap_all_clusters"),
+                    list(extend = "excel", filename = "deg_heatmap_all_clusters")
+                  ),
+                  pageLength = 25, scrollX = TRUE
+                )) %>%
+    DT::formatRound(columns = c(colnames(avg_exp_mat), "SD"), digits = 4)
+}
+```
+
+## DEG Expression: Tumor vs Non-Tumor Cells
+
+```{r deg-tumor-vs-nontumor, fig.width=14, fig.height=10}
+if(length(available_degs) > 0 && "Final_Annotation" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== DEG Expression: Tumor vs Non-Tumor Cells ===\n\n")
+
+  # Derive tumor annotations from Final_Annotation keywords
+  all_final_annots_deg <- unique(na.omit(mouse_tma@meta.data$Final_Annotation))
+  tumor_annotations <- all_final_annots_deg[grepl("glioma|tumor", all_final_annots_deg, ignore.case = TRUE)]
+
+  # Create tumor vs non-tumor grouping
+  mouse_tma$Tumor_Status <- ifelse(mouse_tma$Final_Annotation %in% tumor_annotations,
+                                    "Tumor", "Non-Tumor")
+
+  # Calculate average expression by tumor status
+  avg_exp_tumor <- AverageExpression(mouse_tma,
+                                     features = available_degs,
+                                     group.by = "Tumor_Status",
+                                     assays = "RNA",
+                                     slot = "data")
+
+  avg_exp_tumor_mat <- as.matrix(avg_exp_tumor$RNA)
+
+  # Calculate fold change (Tumor vs Non-Tumor)
+  if("Tumor" %in% colnames(avg_exp_tumor_mat) && "Non-Tumor" %in% colnames(avg_exp_tumor_mat)) {
+    fold_change <- log2((avg_exp_tumor_mat[,"Tumor"] + 0.01) / (avg_exp_tumor_mat[,"Non-Tumor"] + 0.01))
+
+    # Create data frame for plotting
+    fc_df <- data.frame(
+      Gene = names(fold_change),
+      Log2FC = as.numeric(fold_change),
+      Direction = ifelse(names(fold_change) %in% deg_upregulated, "Upregulated",
+                        ifelse(names(fold_change) %in% deg_downregulated, "Downregulated", "Unknown"))
+    )
+    fc_df <- fc_df[order(fc_df$Log2FC, decreasing = TRUE), ]
+    fc_df$Gene <- factor(fc_df$Gene, levels = fc_df$Gene)
+
+    # Bar plot of fold changes
+    p_fc <- ggplot(fc_df, aes(x = Gene, y = Log2FC, fill = Direction)) +
+      geom_bar(stat = "identity", alpha = 0.8) +
+      scale_fill_manual(values = c("Upregulated" = "#E41A1C",
+                                    "Downregulated" = "#377EB8",
+                                    "Unknown" = "grey60")) +
+      geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+      labs(title = "DEG Log2 Fold Change: Tumor vs. Non-Tumor Cells",
+           subtitle = sprintf("Based on %d DEGs from CosMx 1K Brain Panel", length(available_degs)),
+           x = "Gene",
+           y = "Log2(Fold Change)") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7),
+            plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+            plot.subtitle = element_text(hjust = 0.5, size = 11),
+            legend.position = "top")
+
+    print(p_fc)
+
+    # Summary statistics
+    cat("\nFold Change Summary:\n")
+    cat(sprintf("  - Mean Log2FC: %.3f\n", mean(fc_df$Log2FC)))
+    cat(sprintf("  - Median Log2FC: %.3f\n", median(fc_df$Log2FC)))
+    cat(sprintf("  - Genes with Log2FC > 1: %d\n", sum(fc_df$Log2FC > 1)))
+    cat(sprintf("  - Genes with Log2FC < -1: %d\n", sum(fc_df$Log2FC < -1)))
+
+    # Print top upregulated and downregulated
+    cat("\nTop 10 Upregulated in Tumor:\n")
+    top_up <- head(fc_df[order(-fc_df$Log2FC), ], 10)
+    for(i in 1:nrow(top_up)) {
+      cat(sprintf("  %d. %s: Log2FC = %.3f\n", i, top_up$Gene[i], top_up$Log2FC[i]))
+    }
+
+    cat("\nTop 10 Downregulated in Tumor:\n")
+    top_down <- head(fc_df[order(fc_df$Log2FC), ], 10)
+    for(i in 1:nrow(top_down)) {
+      cat(sprintf("  %d. %s: Log2FC = %.3f\n", i, top_down$Gene[i], top_down$Log2FC[i]))
+    }
+  }
+}
+```
+
+## Key DEG Categories: Detailed Expression Analysis
+
+```{r deg-categories-heatmap, fig.width=12, fig.height=10}
+if(length(available_degs) > 0) {
+
+  cat("\n=== Functional Category Expression Heatmaps ===\n\n")
+
+  # Select key categories for detailed visualization
+  key_categories <- c(
+    "Proliferation & Cell Cycle",
+    "Tumor/Glioma Markers",
+    "Immune Cells (Myeloid/Microglia/TAMs)",
+    "Inflammatory Cytokines/Chemokines",
+    "MHC & Antigen Presentation"
+  )
+
+  for(cat_name in key_categories) {
+    if(cat_name %in% names(deg_categories_available)) {
+      markers <- deg_categories_available[[cat_name]]
+
+      if(length(markers) > 0) {
+        cat(sprintf("\n--- %s (%d markers) ---\n", cat_name, length(markers)))
+
+        # Average expression by cluster
+        avg_exp_cat <- AverageExpression(mouse_tma,
+                                         features = markers,
+                                         group.by = "seurat_clusters",
+                                         assays = "RNA",
+                                         slot = "data")
+
+        avg_exp_cat_mat <- as.matrix(avg_exp_cat$RNA)
+
+        # Check for markers with zero variance
+        marker_var <- apply(avg_exp_cat_mat, 1, var)
+        markers_var_ok <- names(marker_var[marker_var > 0 & !is.na(marker_var)])
+
+        if(length(markers_var_ok) < nrow(avg_exp_cat_mat)) {
+          cat(sprintf("  Note: Removed %d markers with zero variance\n",
+                      nrow(avg_exp_cat_mat) - length(markers_var_ok)))
+          avg_exp_cat_mat <- avg_exp_cat_mat[markers_var_ok, , drop = FALSE]
+          markers <- markers_var_ok
+        }
+
+        # Scale
+        avg_exp_cat_scaled <- t(scale(t(avg_exp_cat_mat)))
+
+        # Check for non-finite values
+        if(any(!is.finite(avg_exp_cat_scaled))) {
+          finite_rows <- apply(avg_exp_cat_scaled, 1, function(x) all(is.finite(x)))
+          avg_exp_cat_scaled <- avg_exp_cat_scaled[finite_rows, , drop = FALSE]
+          markers <- rownames(avg_exp_cat_scaled)
+        }
+
+        # Create direction annotation
+        marker_dir <- ifelse(markers %in% deg_upregulated, "Up",
+                            ifelse(markers %in% deg_downregulated, "Down", "Unknown"))
+        names(marker_dir) <- markers
+
+        row_ann <- data.frame(
+          Direction = marker_dir,
+          row.names = markers
+        )
+
+        ann_cols <- list(
+          Direction = c("Up" = "#E41A1C", "Down" = "#377EB8", "Unknown" = "grey80")
+        )
+
+        pheatmap(avg_exp_cat_scaled,
+                 main = paste0(cat_name, " - Expression Across Clusters"),
+                 cluster_rows = TRUE,
+                 cluster_cols = TRUE,
+                 annotation_row = row_ann,
+                 annotation_colors = ann_cols,
+                 color = colorRampPalette(c("blue", "white", "red"))(100),
+                 breaks = seq(-2, 2, length.out = 100),
+                 fontsize_row = 9,
+                 fontsize_col = 10,
+                 angle_col = 45,
+                 show_rownames = TRUE)
+
+        cat("Markers:", paste(markers, collapse = ", "), "\n")
+      }
+    }
+  }
+}
+```
+
+## Integration with Alcantara et al. 2015 Findings
+
+```{r alcantara-integration}
+cat("\n=== Integration with Alcantara et al. (Cancer Cell, 2015) ===\n\n")
+
+cat("Key findings from Alcantara et al. on Ascl1-Cre-ER glioma model:\n\n")
+
+cat("1. **Type I/Classical Glioma Markers:**\n")
+cat("   - NSC-like features: Egfr, Sox9, Nes\n")
+type1_degs <- intersect(c("Sox2", "Notch1", "Egfr", "Sox9"), available_degs)
+cat("   - Available in our DEG list:", paste(type1_degs, collapse = ", "), "\n")
+cat("   - Sox2 (stem cell marker):", ifelse("Sox2" %in% deg_upregulated, "UPREGULATED", "not significant"), "\n")
+cat("   - Notch1 (NSC signaling):", ifelse("Notch1" %in% deg_upregulated, "UPREGULATED", "not significant"), "\n\n")
+
+cat("2. **Type II/Proneural Glioma Markers:**\n")
+cat("   - OPC-like features: Olig2, Pdgfra, Sox10, Erbb3\n")
+type2_degs <- intersect(c("Cspg4", "Pdgfra"), available_degs)
+cat("   - Cspg4 (NG2, OPC marker):", ifelse("Cspg4" %in% deg_upregulated, "UPREGULATED", "not significant"), "\n")
+cat("   - Note: Pdgfra, Olig2, Sox10 not in DEG list but present in full CosMx panel\n\n")
+
+cat("3. **Proliferation & Tumor Progression:**\n")
+prolif_degs <- intersect(c("Birc5", "Top2a", "Ccnd1", "Hmgb2"), available_degs)
+cat("   - Key markers found:", paste(prolif_degs, collapse = ", "), "\n")
+for(marker in prolif_degs) {
+  status <- ifelse(marker %in% deg_upregulated, "UP", "DOWN")
+  cat(sprintf("   - %s: %s\n", marker, status))
+}
+cat("\n")
+
+cat("4. **Immune Microenvironment:**\n")
+cat("   - Alcantara et al. showed extensive immune infiltration in gliomas\n")
+immune_degs <- intersect(c("C1qa", "C1qb", "C1qc", "Cd14", "Lgals3"), available_degs)
+cat("   - Microglia/TAM markers found:", paste(immune_degs, collapse = ", "), "\n")
+cat("   - All are UPREGULATED in tumors, consistent with TAM infiltration\n\n")
+
+cat("5. **Chemokines & Inflammatory Signals:**\n")
+chemo_degs <- intersect(c("Ccl3", "Ccl4", "Ccl5", "Cxcl13"), available_degs)
+cat("   - Chemokines found:", paste(chemo_degs, collapse = ", "), "\n")
+cat("   - All UPREGULATED, indicating active immune recruitment\n\n")
+
+cat("6. **MHC Class I & II Expression:**\n")
+mhc_degs <- intersect(c("H2-Ab1", "H2-D1", "H2-K1"), available_degs)
+cat("   - MHC molecules found:", paste(mhc_degs, collapse = ", "), "\n")
+cat("   - UPREGULATED, suggesting antigen presentation activity\n\n")
+
+cat("7. **Neuronal Markers (Downregulated):**\n")
+neuron_degs <- intersect(c("App", "Calm2", "Calm3", "Cx3cl1", "Meg3"), available_degs)
+cat("   - Neuronal/synaptic markers:", paste(neuron_degs, collapse = ", "), "\n")
+cat("   - All DOWNREGULATED, consistent with tumor microenvironment loss of normal neuronal function\n\n")
+
+cat("**Summary:**\n")
+cat("Our DEG analysis from CosMx 1K Brain panel confirms key findings from Alcantara et al.:\n")
+cat("  ✓ Stem cell markers (Sox2, Notch1) are upregulated in tumors\n")
+cat("  ✓ Proliferation markers (Birc5, Top2a, Ccnd1) are highly upregulated\n")
+cat("  ✓ Extensive immune infiltration (microglia/TAMs, chemokines, MHC molecules)\n")
+cat("  ✓ Loss of neuronal markers in tumor microenvironment\n")
+cat("  ✓ ECM remodeling and angiogenic signals (Bgn, Col16a1, Vegfb, Thbs2)\n")
+```
+
+## UMAP Visualization of Key DEG Markers
+
+```{r deg-umap-visualization, fig.width=15, fig.height=12}
+if(length(available_degs) > 0) {
+
+  cat("\n=== UMAP Visualization of Selected DEG Markers ===\n\n")
+
+  # Select representative markers from each major category
+  key_markers_to_plot <- c(
+    # Proliferation
+    "Top2a", "Birc5", "Ccnd1",
+    # Tumor markers
+    "Sox2", "Cspg4", "Vim",
+    # Immune
+    "C1qa", "Lgals3", "Cd14",
+    # Chemokines
+    "Ccl3", "Ccl4", "Cxcl13",
+    # MHC
+    "H2-Ab1", "H2-D1",
+    # Neuronal (down)
+    "App", "Cx3cl1"
+  )
+
+  key_markers_available <- intersect(key_markers_to_plot, available_degs)
+
+  if(length(key_markers_available) > 0) {
+    p_list <- list()
+
+    for(marker in key_markers_available) {
+      p <- FeaturePlot(mouse_tma, features = marker,
+                      cols = c("lightgrey", "red"),
+                      pt.size = 0.1) +
+        ggtitle(marker) +
+        theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 12),
+              legend.position = "right")
+      p_list[[marker]] <- p
+    }
+
+    for(p in p_list) print(p)
+
+    cat("\nShowing UMAP expression for", length(key_markers_available), "representative DEG markers\n")
+  }
+}
+```
+
+-->
+
+# Sample-Specific Analysis
+
+## Select Samples for Analysis
+
+```{r select-samples}
+# Define which samples to analyze
+# These are SAMPLE NAMES, not indices!
+# Option 1: For rePDOX analysis - use samples named 1-7
+# Option 2: For noPDOX analysis - use samples named 2, 3, 5
+
+# First, check what samples are available
+all_samples <- unique(mouse_tma@meta.data$sample[!is.na(mouse_tma@meta.data$sample)])
+all_samples <- sort(all_samples)
+
+cat("Available samples in dataset:\n")
+print(all_samples)
+cat("\n")
+
+if(use_rePDOX) {
+  # For rePDOX: use samples with names "1", "2", "3", "4", "5", "6", "7"
+  samples_to_analyze <- c("1", "2", "3", "4", "5", "6", "7")
+  ncol_layout <- 3  # 3 samples per row (for 7 samples: 3+3+1)
+  analysis_label <- "Samples 1-7"
+} else {
+  # For noPDOX: use samples with names "2", "3", "5"
+  samples_to_analyze <- c("2", "3", "5")
+  ncol_layout <- 3  # 3 samples in one row
+  analysis_label <- "Samples 2, 3, and 5"
+}
+
+# Filter to only samples that actually exist
+available_samples <- samples_to_analyze[samples_to_analyze %in% all_samples]
+
+if(length(available_samples) == 0) {
+  cat("⚠️  Warning: None of the requested samples were found!\n")
+  cat(sprintf("Requested: %s\n", paste(samples_to_analyze, collapse = ", ")))
+  cat(sprintf("Available: %s\n", paste(all_samples, collapse = ", ")))
+  stop("Cannot proceed without matching samples")
+} else {
+  samples_to_analyze <- available_samples
+  cat(sprintf("✓ Selected samples by NAME: %s\n", paste(samples_to_analyze, collapse = ", ")))
+}
+
+# Subset to selected samples
+cells_to_keep <- mouse_tma@meta.data$sample %in% samples_to_analyze
+mouse_tma_subset <- mouse_tma[, cells_to_keep]
+
+cat(sprintf("\nNumber of cells in selected samples: %s\n", format(ncol(mouse_tma_subset), big.mark = ",")))
+cat("\nSample distribution:\n")
+print(table(mouse_tma_subset@meta.data$sample))
+```
+
+## Split UMAP by Sample (3 Samples per Row)
+
+```{r split-umap, fig.width=14, fig.height=12}
+if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) {
+
+  # Create a new column with sample name + diagnosis for better labeling
+  if("histological_diagnosis" %in% colnames(mouse_tma_subset@meta.data)) {
+    mouse_tma_subset$sample_label <- paste0(
+      mouse_tma_subset$sample,
+      "\n",
+      mouse_tma_subset$histological_diagnosis
+    )
+    split_by_col <- "sample_label"
+  } else {
+    split_by_col <- "sample"
+  }
+
+  markers_list <- c("Egfr", "Sox9", "Erbb3")
+  marker_labels <- c("Type 1: EGFR", "Type 1: SOX9", "Type 2: ERBB3")
+
+  for(i in 1:length(markers_list)) {
+    marker <- markers_list[i]
+    label <- marker_labels[i]
+
+    cat(sprintf("\n=== Plotting %s for %s ===\n", label, analysis_label))
+
+    # Create split UMAP with 3 samples per row
+    p_split_list <- FeaturePlot(mouse_tma_subset,
+                                features = marker,
+                                split.by = split_by_col,
+                                pt.size = 0.5,
+                                order = TRUE,
+                                combine = FALSE)
+    p_split_list <- lapply(names(p_split_list), function(nm) {
+      p_split_list[[nm]] + expr_scale +
+        theme_minimal() +
+        ggtitle(paste(label, "—", nm)) +
+        theme(plot.title = element_text(size = 13, face = "bold", hjust = 0.5),
+              axis.title = element_text(size = 12, face = "bold"),
+              axis.text = element_text(size = 11),
+              legend.position = "right")
+    })
+
+    for(p in p_split_list) print(p)
+  }
+}
+```
+
+<!-- ## Individual Sample Plots (3 Samples in One Row per Marker) -->
+
+<!-- ### Sample Information Table -->
+
+<!-- ```{r sample-info-table} -->
+<!-- if("sample" %in% colnames(mouse_tma@meta.data)) { -->
+<!--   cat("=== Sample Information for Plotted Samples ===\n\n") -->
+
+<!--   # Create sample information table for the selected samples -->
+<!--   required_cols <- c("sample", "type", "histological_diagnosis", "sample_base") -->
+<!--   available_cols <- required_cols[required_cols %in% colnames(mouse_tma@meta.data)] -->
+
+<!--   if(length(available_cols) > 1) { -->
+<!--     # Filter to only the samples being plotted -->
+<!--     sample_metadata <- mouse_tma@meta.data %>% -->
+<!--       filter(sample %in% samples_to_analyze) -->
+
+<!--     # Build summary based on available columns -->
+<!--     if(all(c("sample", "type", "histological_diagnosis") %in% available_cols)) { -->
+<!--       sample_table <- sample_metadata %>% -->
+<!--         group_by(sample, type, histological_diagnosis) %>% -->
+<!--         summarise( -->
+<!--           n_cells = n(), -->
+<!--           mean_nFeature = round(mean(nFeature_RNA, na.rm = TRUE), 1), -->
+<!--           mean_nCount = round(mean(nCount_RNA, na.rm = TRUE), 1), -->
+<!--           .groups = "drop" -->
+<!--         ) %>% -->
+<!--         arrange(sample) -->
+<!--     } else { -->
+<!--       sample_table <- sample_metadata %>% -->
+<!--         group_by(sample) %>% -->
+<!--         summarise( -->
+<!--           n_cells = n(), -->
+<!--           mean_nFeature = round(mean(nFeature_RNA, na.rm = TRUE), 1), -->
+<!--           mean_nCount = round(mean(nCount_RNA, na.rm = TRUE), 1), -->
+<!--           .groups = "drop" -->
+<!--         ) %>% -->
+<!--         arrange(sample) -->
+<!--     } -->
+
+<!--     # Display interactive table -->
+<!--     DT::datatable( -->
+<!--       sample_table, -->
+<!--       caption = "Sample Information for Marker Expression Plots", -->
+<!--       options = list( -->
+<!--         pageLength = 10, -->
+<!--         scrollX = TRUE, -->
+<!--         autoWidth = TRUE, -->
+<!--         dom = 't',  # Only show table (no search/pagination for small tables) -->
+<!--         columnDefs = list( -->
+<!--           list(className = 'dt-center', targets = '_all') -->
+<!--         ) -->
+<!--       ), -->
+<!--       rownames = FALSE -->
+<!--     ) %>% -->
+<!--       DT::formatStyle( -->
+<!--         columns = colnames(sample_table), -->
+<!--         fontSize = '12px' -->
+<!--       ) -->
+<!--   } else { -->
+<!--     # Show basic table -->
+<!--     basic_table <- mouse_tma@meta.data %>% -->
+<!--       filter(sample %in% samples_to_analyze) %>% -->
+<!--       group_by(sample) %>% -->
+<!--       summarise(n_cells = n(), .groups = "drop") -->
+
+<!--     DT::datatable(basic_table, caption = "Sample Information", options = list(dom = 't')) -->
+<!--   } -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ### Marker Expression Plots -->
+
+<!-- ```{r individual-samples, fig.width=18, fig.height=5} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma))) { -->
+
+<!--   cat("\n=== Type 1 and Type 2 Markers Across Samples (3 Samples per Row) ===\n") -->
+
+<!--   # Set RNA assay -->
+<!--   DefaultAssay(mouse_tma) <- "RNA" -->
+
+<!--   markers_list <- c("Egfr", "Sox9", "Erbb3") -->
+<!--   marker_labels <- c("Type 1: EGFR", "Type 1: SOX9", "Type 2: ERBB3") -->
+
+<!--   for(i in 1:length(markers_list)) { -->
+<!--     marker <- markers_list[i] -->
+<!--     label <- marker_labels[i] -->
+
+<!--     cat(sprintf("\n=== Plotting %s across all samples ===\n", label)) -->
+
+<!--     # Create list to store individual sample plots -->
+<!--     p_list <- list() -->
+
+<!--     for(j in 1:length(samples_to_analyze)) { -->
+<!--       sample_name <- samples_to_analyze[j] -->
+
+<!--       # Subset to single sample -->
+<!--       cells_sample <- mouse_tma@meta.data$sample == sample_name -->
+<!--       mouse_tma_single <- mouse_tma[, cells_sample] -->
+
+<!--       # Get histological diagnosis for this sample -->
+<!--       if("histological_diagnosis" %in% colnames(mouse_tma@meta.data)) { -->
+<!--         diagnosis <- unique(mouse_tma@meta.data$histological_diagnosis[cells_sample]) -->
+<!--         diagnosis <- diagnosis[!is.na(diagnosis)][1]  # Get first non-NA value -->
+<!--         plot_title <- paste0(sample_name, "\n", diagnosis) -->
+<!--       } else { -->
+<!--         plot_title <- sample_name -->
+<!--       } -->
+
+<!--       # Create feature plot for this marker and sample -->
+<!--       p_list[[j]] <- FeaturePlot(mouse_tma_single, features = marker, pt.size = 0.5, order = TRUE) + -->
+<!--         expr_scale + -->
+<!--         ggtitle(plot_title) + -->
+<!--         theme_minimal() + -->
+<!--         theme(plot.title = element_text(size = 10, face = "bold", hjust = 0.5)) -->
+<!--     } -->
+
+<!--     # Combine all 3 samples in one row -->
+<!--     if(length(p_list) == 3) { -->
+<!--       combined <- p_list[[1]] | p_list[[2]] | p_list[[3]] -->
+<!--     } else if(length(p_list) == 2) { -->
+<!--       combined <- p_list[[1]] | p_list[[2]] -->
+<!--     } else { -->
+<!--       combined <- p_list[[1]] -->
+<!--     } -->
+
+<!--     combined <- combined + -->
+<!--       plot_annotation(title = label, -->
+<!--                      theme = theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5))) -->
+
+<!--     print(combined) -->
+<!--   } -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ## Expression Summary Statistics by Sample -->
+
+<!-- ```{r sample-stats} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) { -->
+
+<!--   cat("\n=== Expression Summary for Selected Samples ===\n") -->
+
+<!--   expr_data <- GetAssayData(mouse_tma_subset, assay = "RNA", layer = "data") -->
+
+<!--   summary_df <- data.frame() -->
+
+<!--   for(sample_name in samples_to_analyze) { -->
+<!--     sample_cells <- colnames(mouse_tma_subset)[mouse_tma_subset@meta.data$sample == sample_name] -->
+
+<!--     for(marker in c("Egfr", "Sox9", "Erbb3")) { -->
+<!--       expr_vals <- expr_data[marker, sample_cells] -->
+
+<!--       summary_df <- rbind(summary_df, data.frame( -->
+<!--         Sample = sample_name, -->
+<!--         Marker = marker, -->
+<!--         Type = ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2"), -->
+<!--         Mean_Expression = mean(expr_vals), -->
+<!--         Pct_Expressing = sum(expr_vals > 0) / length(expr_vals) * 100, -->
+<!--         Median_Expression = median(expr_vals), -->
+<!--         Max_Expression = max(expr_vals) -->
+<!--       )) -->
+<!--     } -->
+<!--   } -->
+
+<!--   # Print summary table -->
+<!--   cat("\nExpression statistics:\n") -->
+<!--   print(summary_df) -->
+
+<!--   # Create interactive table -->
+<!--   DT::datatable(summary_df, -->
+<!--                 caption = paste("Type 1/Type 2 Marker Expression Summary -", analysis_label), -->
+<!--                 options = list(pageLength = 20, scrollX = TRUE), -->
+<!--                 rownames = FALSE) %>% -->
+<!--     DT::formatRound(columns = c("Mean_Expression", "Pct_Expressing", "Median_Expression", "Max_Expression"), -->
+<!--                     digits = 2) -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ## Expression Heatmap by Sample -->
+
+<!-- ```{r expression-heatmap, fig.width=12, fig.height=6} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) { -->
+
+<!--   cat("\n=== Creating Expression Heatmap ===\n") -->
+
+<!--   # Create summary heatmap -->
+<!--   avg_expr_wide <- summary_df %>% -->
+<!--     select(Sample, Marker, Mean_Expression) %>% -->
+<!--     tidyr::pivot_wider(names_from = Sample, values_from = Mean_Expression) %>% -->
+<!--     column_to_rownames("Marker") -->
+
+<!--   row_annotation <- data.frame( -->
+<!--     Type = c("Type 1", "Type 2", "Type 1"), -->
+<!--     row.names = c("Egfr", "Erbb3", "Sox9") -->
+<!--   ) -->
+
+<!--   ann_colors <- list( -->
+<!--     Type = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8") -->
+<!--   ) -->
+
+<!--   pheatmap(as.matrix(avg_expr_wide), -->
+<!--            main = paste("Type 1/Type 2 Marker Expression -", analysis_label), -->
+<!--            cluster_rows = FALSE, -->
+<!--            cluster_cols = TRUE, -->
+<!--            annotation_row = row_annotation, -->
+<!--            annotation_colors = ann_colors, -->
+<!--            color = colorRampPalette(c("white", "yellow", "orange", "red", "darkred"))(100), -->
+<!--            display_numbers = TRUE, -->
+<!--            number_format = "%.2f", -->
+<!--            fontsize = 11, -->
+<!--            angle_col = 45) -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ## Type 1 vs Type 2 Score Comparison -->
+
+<!-- ```{r type-scores, fig.width=10, fig.height=8} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) { -->
+
+<!--   cat("\n=== Type 1 vs Type 2 Score Comparison ===\n") -->
+
+<!--   # Calculate Type 1 vs Type 2 scores per sample -->
+<!--   type1_scores <- summary_df %>% -->
+<!--     filter(Type == "Type 1") %>% -->
+<!--     group_by(Sample) %>% -->
+<!--     summarise(Type1_Score = mean(Mean_Expression), .groups = "drop") -->
+
+<!--   type2_scores <- summary_df %>% -->
+<!--     filter(Type == "Type 2") %>% -->
+<!--     group_by(Sample) %>% -->
+<!--     summarise(Type2_Score = mean(Mean_Expression), .groups = "drop") -->
+
+<!--   score_df <- left_join(type1_scores, type2_scores, by = "Sample") -->
+<!--   score_df$Dominant <- ifelse(score_df$Type1_Score > score_df$Type2_Score, "Type 1", "Type 2") -->
+<!--   score_df$Difference <- abs(score_df$Type1_Score - score_df$Type2_Score) -->
+
+<!--   print(score_df) -->
+
+<!--   # Create scatter plot showing Type 1 vs Type 2 dominance -->
+<!--   p_score <- ggplot(score_df, aes(x = Type1_Score, y = Type2_Score, label = Sample)) + -->
+<!--     geom_point(aes(color = Dominant, size = Difference), alpha = 0.7) + -->
+<!--     geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") + -->
+<!--     geom_text(nudge_x = 0.05, nudge_y = 0.05, size = 3.5) + -->
+<!--     scale_color_manual(values = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")) + -->
+<!--     scale_size_continuous(range = c(4, 10)) + -->
+<!--     labs(title = paste("Type 1 vs Type 2 Marker Expression -", analysis_label), -->
+<!--          subtitle = "Samples above diagonal are Type 1-dominant, below are Type 2-dominant", -->
+<!--          x = "Type 1 Score (Mean of Egfr + Sox9)", -->
+<!--          y = "Type 2 Score (Erbb3)", -->
+<!--          size = "Score Difference") + -->
+<!--     theme_minimal() + -->
+<!--     theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"), -->
+<!--           plot.subtitle = element_text(hjust = 0.5, size = 11)) -->
+
+<!--   print(p_score) -->
+
+<!--   # Bar plot showing dominance -->
+<!--   p_bar <- ggplot(score_df, aes(x = reorder(Sample, Type1_Score - Type2_Score))) + -->
+<!--     geom_col(aes(y = Type1_Score, fill = "Type 1"), alpha = 0.7, width = 0.4, position = position_nudge(x = -0.2)) + -->
+<!--     geom_col(aes(y = Type2_Score, fill = "Type 2"), alpha = 0.7, width = 0.4, position = position_nudge(x = 0.2)) + -->
+<!--     scale_fill_manual(values = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")) + -->
+<!--     labs(title = "Type 1 vs Type 2 Expression by Sample", -->
+<!--          x = "Sample", -->
+<!--          y = "Mean Expression Score", -->
+<!--          fill = "Marker Type") + -->
+<!--     theme_minimal() + -->
+<!--     theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"), -->
+<!--           axis.text.x = element_text(angle = 45, hjust = 1)) -->
+
+<!--   print(p_bar) -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ## Violin Plots by Sample -->
+
+<!-- ```{r violin-by-sample, fig.width=14, fig.height=8} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) { -->
+
+<!--   cat("=== Violin Plots for Type 1/Type 2 Markers by Sample ===\n") -->
+
+<!--   # Create violin plots for each marker -->
+<!--   p_violin_list <- list() -->
+
+<!--   for(marker in c("Egfr", "Sox9", "Erbb3")) { -->
+<!--     marker_type <- ifelse(marker %in% c("Egfr", "Sox9"), "Type 1", "Type 2") -->
+<!--     marker_color <- ifelse(marker %in% c("Egfr", "Sox9"), "#E41A1C", "#377EB8") -->
+
+<!--     p_violin_list[[marker]] <- VlnPlot(mouse_tma_subset, -->
+<!--                                        features = marker, -->
+<!--                                        group.by = "sample", -->
+<!--                                        pt.size = 0, -->
+<!--                                        cols = rep(marker_color, length(samples_to_analyze))) + -->
+<!--       ggtitle(paste0(marker, " (", marker_type, ")")) + -->
+<!--       theme_minimal() + -->
+<!--       theme(legend.position = "none", -->
+<!--             axis.text.x = element_text(angle = 45, hjust = 1)) -->
+<!--   } -->
+
+<!--   # Combine violin plots (1x3 layout) -->
+<!--   combined_violin <- p_violin_list[[1]] | p_violin_list[[2]] | p_violin_list[[3]] -->
+
+<!--   combined_violin <- combined_violin + -->
+<!--     plot_annotation(title = paste("Type 1 and Type 2 Marker Expression Distribution -", analysis_label), -->
+<!--                    theme = theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5))) -->
+
+<!--   print(combined_violin) -->
+<!-- } -->
+<!-- ``` -->
+
+<!-- ## Percentage of Cells Expressing Markers -->
+
+<!-- ```{r percentage-expressing, fig.width=12, fig.height=6} -->
+<!-- if(all(c("Egfr", "Sox9", "Erbb3") %in% rownames(mouse_tma_subset))) { -->
+
+<!--   cat("=== Percentage of Cells Expressing Markers ===\n") -->
+
+<!--   # Create percentage summary -->
+<!--   pct_df <- summary_df %>% -->
+<!--     select(Sample, Marker, Pct_Expressing, Type) -->
+
+<!--   # Bar plot -->
+<!--   p_pct <- ggplot(pct_df, aes(x = Sample, y = Pct_Expressing, fill = Marker)) + -->
+<!--     geom_bar(stat = "identity", position = "dodge", alpha = 0.8) + -->
+<!--     scale_fill_manual(values = c("Egfr" = "#E41A1C", -->
+<!--                                  "Sox9" = "#FF7F00", -->
+<!--                                  "Erbb3" = "#377EB8")) + -->
+<!--     labs(title = paste("Percentage of Cells Expressing Type 1/Type 2 Markers -", analysis_label), -->
+<!--          x = "Sample", -->
+<!--          y = "% of Cells Expressing Marker") + -->
+<!--     theme_minimal() + -->
+<!--     theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"), -->
+<!--           axis.text.x = element_text(angle = 45, hjust = 1, size = 10)) -->
+
+<!--   print(p_pct) -->
+
+<!--   # Heatmap of percentages -->
+<!--   pct_wide <- pct_df %>% -->
+<!--     select(Sample, Marker, Pct_Expressing) %>% -->
+<!--     pivot_wider(names_from = Sample, values_from = Pct_Expressing) %>% -->
+<!--     column_to_rownames("Marker") -->
+
+<!--   pheatmap(as.matrix(pct_wide), -->
+<!--            main = "Percentage of Cells Expressing Markers", -->
+<!--            cluster_rows = FALSE, -->
+<!--            cluster_cols = TRUE, -->
+<!--            color = colorRampPalette(c("white", "steelblue", "darkblue"))(100), -->
+<!--            display_numbers = TRUE, -->
+<!--            number_format = "%.1f%%", -->
+<!--            fontsize = 11, -->
+<!--            angle_col = 45) -->
+<!-- } -->
+<!-- ``` -->
+
+# Figure 3-Style Analysis: Complete Marker Panel
+
+This section recreates the analysis approach from Figure 3 of the manuscript, examining all five key markers (HER3/Erbb3, EGFR/Egfr, SOX9/Sox9, Olig2, GFAP/Gfap) that differentiate Type 1 (invasive, no necrosis) from Type 2 (necrotic) tumors.
+
+## Define Complete Marker Set
+
+```{r figure3-markers}
+# All 5 markers from Figure 3
+figure3_markers <- c("Erbb3", "Egfr", "Sox9", "Olig2", "Gfap")
+
+# Check availability
+available_fig3 <- figure3_markers[figure3_markers %in% rownames(mouse_tma)]
+missing_fig3 <- figure3_markers[!figure3_markers %in% rownames(mouse_tma)]
+
+cat("=== Figure 3 Marker Availability ===\n")
+cat("Available markers:", paste(available_fig3, collapse = ", "), "\n")
+if(length(missing_fig3) > 0) {
+  cat("Missing markers:", paste(missing_fig3, collapse = ", "), "\n")
+}
+```
+
+## Marker Expression by Histological Diagnosis (Type 1 vs Type 2)
+
+```{r figure3-expression-by-diagnosis, include=FALSE}
+# Build marker_stats pooled by Tumor_Type (one row per Marker x Tumor_Type)
+# Type 1 = Brain tumor (Type I) only
+# Type 2 = Brain tumor (Type II) + Type I and II + GFAP-cre-ERT2
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+
+  type1_diags <- c("Brain tumor (Type I)")
+  type2_diags <- c("Brain tumor (Type II)", "Brain tumor (Type I and II)",
+                   "Brain tumor (Type GFAP-cre-ERT2)")
+  all_tumor_diags <- c(type1_diags, type2_diags)
+
+  mouse_tma_brain_tumor <- subset(mouse_tma,
+                                   histological_diagnosis %in% all_tumor_diags)
+
+  cat(sprintf("Total tumor cells: %s\n", format(ncol(mouse_tma_brain_tumor), big.mark = ",")))
+  cat(sprintf("  Type 1 cells: %s\n",
+              format(sum(mouse_tma_brain_tumor$histological_diagnosis %in% type1_diags),
+                     big.mark = ",")))
+  cat(sprintf("  Type 2 cells: %s\n",
+              format(sum(mouse_tma_brain_tumor$histological_diagnosis %in% type2_diags),
+                     big.mark = ",")))
+
+  marker_stats <- data.frame()
+
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_brain_tumor, assay = "RNA", layer = "data")[marker, ]
+    meta <- mouse_tma_brain_tumor@meta.data
+
+    for(tt in c("Type 1", "Type 2")) {
+      diags    <- if(tt == "Type 1") type1_diags else type2_diags
+      tt_cells <- meta$histological_diagnosis %in% diags
+      if(sum(tt_cells) == 0) next
+      expr_tt  <- expr[tt_cells]
+
+      marker_stats <- rbind(marker_stats, data.frame(
+        Marker          = marker,
+        Tumor_Type      = tt,
+        N_cells         = length(expr_tt),
+        Pct_Expressing  = sum(expr_tt > 0) / length(expr_tt) * 100,
+        Mean_Expression = mean(expr_tt),
+        SEM_Expression  = sd(expr_tt) / sqrt(length(expr_tt)),
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+}
+```
+
+### % of Cells Expressing Each Marker (per Sample)
+
+```{r figure3-pct-bars, fig.width=18, fig.height=12}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data) &&
+   "sample_base" %in% colnames(mouse_tma@meta.data)) {
+
+  type1_diags <- c("Brain tumor (Type I)")
+  type2_diags <- c("Brain tumor (Type II)", "Brain tumor (Type I and II)",
+                   "Brain tumor (Type GFAP-cre-ERT2)")
+  all_tumor_diags <- c(type1_diags, type2_diags)
+
+  mouse_tma_bt <- subset(mouse_tma, histological_diagnosis %in% all_tumor_diags)
+
+  sample_pct_diag <- data.frame()
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_bt, assay = "RNA", layer = "data")[marker, ]
+    meta <- mouse_tma_bt@meta.data
+
+    for(samp in unique(meta$sample_base)) {
+      samp_cells <- meta$sample_base == samp
+      if(sum(samp_cells) < 5) next
+      expr_samp   <- expr[samp_cells]
+      diag_samp   <- unique(meta$histological_diagnosis[samp_cells])[1]
+      tumor_label <- if(diag_samp %in% type1_diags) "Type 1" else "Type 2"
+
+      sample_pct_diag <- rbind(sample_pct_diag, data.frame(
+        Marker     = marker,
+        Sample     = samp,
+        Tumor_Type = tumor_label,
+        Pct        = sum(expr_samp > 0) / length(expr_samp) * 100,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  # Order samples: Type 1 first, then Type 2, alphabetically within each group
+  sample_order <- sample_pct_diag %>%
+    select(Sample, Tumor_Type) %>%
+    distinct() %>%
+    arrange(Tumor_Type, Sample) %>%
+    pull(Sample)
+  sample_pct_diag$Sample <- factor(sample_pct_diag$Sample, levels = sample_order)
+
+  p_fig3_bars <- ggplot(sample_pct_diag,
+                        aes(x = Sample, y = Pct, fill = Tumor_Type)) +
+    geom_bar(stat = "identity", width = 0.8) +
+    geom_text(aes(label = sprintf("%.1f%%", Pct)),
+              vjust = -0.4, size = 2.8, fontface = "bold") +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type 1" = "#2E86AB", "Type 2" = "#A23B72")) +
+    theme_minimal() +
+    theme(
+      axis.text.x  = element_text(angle = 45, hjust = 1, size = 9),
+      axis.title   = element_text(size = 12, face = "bold"),
+      strip.text   = element_text(size = 12, face = "bold"),
+      legend.position = "top",
+      panel.grid.major.x = element_blank()
+    ) +
+    labs(
+      title    = "Marker Expression: % of Cells Expressing per Sample",
+      subtitle = "Each bar = one biological sample; color indicates tumor type",
+      x = "Sample", y = "% Cells Expressing", fill = "Tumor Type"
+    )
+  print(p_fig3_bars)
+}
+```
+
+### Mean Expression Level per Group
+
+```{r figure3-mean-bars, fig.width=18, fig.height=12}
+if(exists("marker_stats") && nrow(marker_stats) > 0) {
+  p_fig3_mean <- ggplot(marker_stats,
+                        aes(x = Tumor_Type, y = Mean_Expression, fill = Tumor_Type)) +
+    geom_bar(stat = "identity", width = 0.7) +
+    geom_errorbar(aes(ymin = pmax(Mean_Expression - SEM_Expression, 0),
+                      ymax = Mean_Expression + SEM_Expression),
+                  width = 0.25, linewidth = 0.7, colour = "black") +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type 1" = "#2E86AB", "Type 2" = "#A23B72")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(size = 11, face = "bold"),
+      axis.title  = element_text(size = 12, face = "bold"),
+      strip.text  = element_text(size = 12, face = "bold"),
+      legend.position = "top",
+      panel.grid.major.x = element_blank()
+    ) +
+    labs(
+      title    = "Marker Expression: Mean Expression Level (Type 1 vs Type 2 Tumors)",
+      subtitle = "Mean ± SEM across all cells per group",
+      x = "Tumor Type", y = "Mean Expression Level", fill = "Tumor Type"
+    )
+  print(p_fig3_mean)
+}
+```
+
+### % Expressing by Sample (Biological Replicates ± SEM)
+
+```{r figure3-pct-by-sample, fig.width=18, fig.height=12}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data) &&
+   "sample_base" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== Per-Sample % Expressing (Biological Replicates) ===\n\n")
+
+  tumor_diagnoses <- c("Brain tumor (Type I)", "Brain tumor (Type II)",
+                       "Brain tumor (Type I and II)", "Brain tumor (Type GFAP-cre-ERT2)")
+  mouse_tma_brain_tumor <- subset(mouse_tma, histological_diagnosis %in% tumor_diagnoses)
+
+  tumor_type_map <- c(
+    "Brain tumor (Type I)"           = "Type 1",
+    "Brain tumor (Type I and II)"    = "Type 2",
+    "Brain tumor (Type II)"          = "Type 2",
+    "Brain tumor (Type GFAP-cre-ERT2)" = "Type 2"
+  )
+
+  sample_pct <- data.frame()
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_brain_tumor, assay = "RNA", layer = "data")[marker, ]
+    meta <- mouse_tma_brain_tumor@meta.data
+
+    for(samp in unique(meta$sample_base)) {
+      samp_cells <- meta$sample_base == samp
+      if(sum(samp_cells) < 5) next
+      expr_samp <- expr[samp_cells]
+      diag_samp <- unique(meta$histological_diagnosis[samp_cells])[1]
+      tumor_label <- tumor_type_map[diag_samp]
+      if(is.na(tumor_label)) next
+
+      sample_pct <- rbind(sample_pct, data.frame(
+        Marker     = marker,
+        Sample     = samp,
+        Tumor_Type = tumor_label,
+        Pct        = sum(expr_samp > 0) / length(expr_samp) * 100,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  # Mean ± SEM across samples per Tumor_Type
+  replicate_stats <- sample_pct %>%
+    group_by(Marker, Tumor_Type) %>%
+    summarise(
+      N_samples      = n(),
+      Mean_Pct       = mean(Pct),
+      SEM_Pct        = sd(Pct) / sqrt(n()),
+      .groups = "drop"
+    )
+
+  cat("Samples per group:\n")
+  print(replicate_stats %>% select(Marker, Tumor_Type, N_samples) %>% distinct())
+
+  p_replicate_pct <- ggplot(replicate_stats,
+                            aes(x = Tumor_Type, y = Mean_Pct, fill = Tumor_Type)) +
+    geom_bar(stat = "identity", position = "dodge", width = 0.7) +
+    geom_errorbar(aes(ymin = pmax(Mean_Pct - SEM_Pct, 0),
+                      ymax = Mean_Pct + SEM_Pct),
+                  width = 0.25, linewidth = 0.7, colour = "black") +
+    geom_jitter(data = sample_pct,
+                aes(x = Tumor_Type, y = Pct, fill = Tumor_Type),
+                shape = 21, size = 2, width = 0.15, alpha = 0.7,
+                colour = "black") +
+    geom_text(aes(label = sprintf("n=%d", N_samples), y = 0),
+              vjust = 1.5, size = 3, colour = "grey30") +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type 1" = "#2E86AB", "Type 2" = "#A23B72")) +
+    theme_minimal() +
+    theme(
+      axis.text.x  = element_text(size = 11, face = "bold"),
+      axis.title   = element_text(size = 12, face = "bold"),
+      strip.text   = element_text(size = 12, face = "bold"),
+      legend.position = "top",
+      panel.grid.major.x = element_blank()
+    ) +
+    labs(
+      title    = "Marker Expression by Tumor Type: Per-Sample % Expressing",
+      subtitle = "Each dot = one biological sample; bars show mean ± SEM across samples",
+      x        = "Tumor Type",
+      y        = "% Cells Expressing (per sample)",
+      fill     = "Tumor Type"
+    )
+
+  print(p_replicate_pct)
+}
+```
+
+<!--
+## Feature Plots for All Figure 3 Markers
+
+```{r figure3-feature-plots, fig.width=18, fig.height=14}
+if(length(available_fig3) >= 3) {
+  cat("\n=== Creating Feature Plots for All Figure 3 Markers ===\n\n")
+
+  # Individual feature plots
+  plot_list <- list()
+  for(marker in available_fig3) {
+    p <- FeaturePlot(mouse_tma, features = marker,
+                     pt.size = 0.5, order = TRUE) +
+      expr_scale +
+      theme_minimal() +
+      theme(
+        plot.title = element_text(size = 14, face = "bold"),
+        legend.position = "right"
+      ) +
+      labs(title = paste0(marker, " Expression"))
+
+    plot_list[[marker]] <- p
+  }
+
+  # Combine all plots
+  combined_plot <- wrap_plots(plot_list, ncol = 3) +
+    plot_annotation(
+      title = "Figure 3 Markers: Spatial Expression Patterns",
+      theme = theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5))
+    )
+
+  print(combined_plot)
+}
+```
+-->
+<!--
+## Violin Plots by Histological Diagnosis
+
+```{r figure3-violin-diagnosis, fig.width=18, fig.height=12}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== Creating Violin Plots by Diagnosis ===\n\n")
+
+  p_violin_list <- VlnPlot(mouse_tma,
+                           features = available_fig3,
+                           group.by = "histological_diagnosis",
+                           pt.size = 0,
+                           combine = FALSE)
+  p_violin_list <- lapply(p_violin_list, function(p) {
+    p + theme_minimal() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 12),
+        axis.title = element_text(size = 13, face = "bold"),
+        plot.title = element_text(size = 14, face = "bold")
+      )
+  })
+  p_violin <- wrap_plots(p_violin_list, ncol = 3)
+
+  print(p_violin)
+}
+```
+-->
+## Heatmap of Figure 3 Markers Across Samples
+
+```{r figure3-heatmap, fig.width=14, fig.height=10}
+if(length(available_fig3) >= 3 && "sample" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== Creating Heatmap of Figure 3 Markers ===\n\n")
+
+  # Calculate mean expression by sample
+  samples <- sort(unique(mouse_tma@meta.data$sample[!is.na(mouse_tma@meta.data$sample)]))
+
+  expr_matrix <- matrix(0, nrow = length(available_fig3), ncol = length(samples))
+  rownames(expr_matrix) <- available_fig3
+  colnames(expr_matrix) <- samples
+
+  for(marker in available_fig3) {
+    for(samp in samples) {
+      sample_cells <- mouse_tma@meta.data$sample == samp & !is.na(mouse_tma@meta.data$sample)
+      expr <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")[marker, sample_cells]
+      expr_matrix[marker, as.character(samp)] <- mean(expr)
+    }
+  }
+
+  # Annotation for marker classification
+  marker_annotation <- data.frame(
+    Marker_Type = ifelse(rownames(expr_matrix) %in% c("Egfr", "Sox9", "Olig2", "Gfap"),
+                         "Type 1", "Type 2"),
+    row.names = rownames(expr_matrix)
+  )
+
+  # Create heatmap
+  pheatmap(expr_matrix,
+           main = "Figure 3 Markers: Mean Expression Across Samples",
+           cluster_rows = TRUE,
+           cluster_cols = TRUE,
+           scale = "row",
+           color = colorRampPalette(c("blue", "white", "red"))(100),
+           annotation_row = marker_annotation,
+           annotation_colors = list(
+             Marker_Type = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")
+           ),
+           fontsize = 11,
+           angle_col = 45)
+
+  # Table for download
+  fig3_table <- as.data.frame(round(expr_matrix, 4))
+  fig3_table <- cbind(Marker = rownames(fig3_table),
+                      Marker_Type = marker_annotation$Marker_Type,
+                      fig3_table,
+                      SD = round(apply(expr_matrix, 1, sd), 4))
+  DT::datatable(fig3_table, rownames = FALSE,
+                caption = "Mean Expression: Figure 3 Markers Across Samples",
+                extensions = "Buttons",
+                options = list(
+                  dom = "Bfrtip",
+                  buttons = list(
+                    list(extend = "csv",   filename = "figure3_markers_heatmap"),
+                    list(extend = "excel", filename = "figure3_markers_heatmap")
+                  ),
+                  pageLength = 20, scrollX = TRUE
+                )) %>%
+    DT::formatRound(columns = c(colnames(expr_matrix), "SD"), digits = 4)
+}
+```
+
+## Direct Comparison: Type I vs Type II Only
+
+This section focuses specifically on **Brain tumor (Type I)** vs **Brain tumor (Type II)** samples only, excluding mixed (Type I and II) and GFAP-cre-ERT2 tumors.
+
+```{r type1-vs-type2-direct, fig.width=18, fig.height=14}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== Direct Type I vs Type II Comparison ===\n\n")
+
+  # Filter for Type I and Type II only
+  mouse_tma_type1_type2 <- subset(mouse_tma,
+                                   histological_diagnosis %in% c("Brain tumor (Type I)",
+                                                                 "Brain tumor (Type II)"))
+
+  cat(sprintf("Type I cells: %s\n",
+              format(sum(mouse_tma_type1_type2$histological_diagnosis == "Brain tumor (Type I)"),
+                     big.mark = ",")))
+  cat(sprintf("Type II cells: %s\n",
+              format(sum(mouse_tma_type1_type2$histological_diagnosis == "Brain tumor (Type II)"),
+                     big.mark = ",")))
+  cat(sprintf("Total cells: %s\n\n", format(ncol(mouse_tma_type1_type2), big.mark = ",")))
+
+  # 1. Violin plots comparing Type I vs Type II
+  cat("=== Creating Violin Plots (Type I vs Type II) ===\n")
+
+  p_violin_comparison_list <- VlnPlot(mouse_tma_type1_type2,
+                                      features = available_fig3,
+                                      group.by = "histological_diagnosis",
+                                      pt.size = 0,
+                                      cols = c("Brain tumor (Type I)" = "#2E86AB",
+                                               "Brain tumor (Type II)" = "#A23B72"),
+                                      combine = FALSE)
+  p_violin_comparison_list <- lapply(p_violin_comparison_list, function(p) {
+    p + theme_minimal() +
+      theme(
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 12, face = "bold"),
+        axis.title.x = element_blank(),
+        axis.title.y = element_text(size = 13, face = "bold"),
+        legend.text = element_text(size = 12),
+        legend.title = element_text(size = 13, face = "bold"),
+        plot.title = element_text(size = 14, face = "bold")
+      )
+  })
+  p_violin_comparison <- wrap_plots(p_violin_comparison_list, ncol = 3)
+
+  print(p_violin_comparison)
+
+  # 3. Bar plots showing % expressing cells
+  cat("\n=== Creating Bar Plots (% Expressing Cells) ===\n")
+
+  pct_data <- data.frame()
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_type1_type2, assay = "RNA", layer = "data")[marker, ]
+
+    for(tumor_type in c("Brain tumor (Type I)", "Brain tumor (Type II)")) {
+      type_cells <- mouse_tma_type1_type2@meta.data$histological_diagnosis == tumor_type
+      expr_type <- expr[type_cells]
+      pct_expressing <- sum(expr_type > 0) / length(expr_type) * 100
+
+      tumor_label <- gsub("Brain tumor \\(|\\)", "", tumor_type)
+
+      pct_data <- rbind(pct_data, data.frame(
+        Marker = marker,
+        Tumor_Type = tumor_label,
+        Pct_Expressing = pct_expressing,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  p_pct_bar <- ggplot(pct_data, aes(x = Tumor_Type, y = Pct_Expressing, fill = Tumor_Type)) +
+    geom_bar(stat = "identity", position = "dodge", width = 0.7) +
+    geom_text(aes(label = sprintf("%.1f%%", Pct_Expressing)),
+              vjust = -0.5, size = 3.5, fontface = "bold") +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type I" = "#2E86AB", "Type II" = "#A23B72")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(size = 11, face = "bold"),
+      axis.title = element_text(size = 12, face = "bold"),
+      strip.text = element_text(size = 12, face = "bold"),
+      legend.position = "top",
+      panel.grid.major.x = element_blank()
+    ) +
+    labs(
+      title = "Figure 3 Style: Percentage of Cells Expressing Each Marker",
+      subtitle = "Type I vs Type II Tumors (pooled across all cells per group)",
+      x = "Tumor Type",
+      y = "% Cells Expressing",
+      fill = "Tumor Type"
+    )
+
+  print(p_pct_bar)
+
+  # 5. Feature plots side-by-side for Type I and Type II
+  cat("\n=== Creating Split Feature Plots ===\n")
+
+  for(marker in available_fig3) {
+    p_split <- FeaturePlot(mouse_tma_type1_type2,
+                          features = marker,
+                          split.by = "histological_diagnosis",
+                          pt.size = 0.5,
+                          order = TRUE) +
+      expr_scale +
+      theme_minimal() +
+      theme(
+        plot.title = element_text(size = 14, face = "bold"),
+        strip.text = element_text(size = 11, face = "bold")
+      ) +
+      labs(title = paste0(marker, " Expression: Type I vs Type II"))
+
+    print(p_split)
+  }
+
+  # 6. Summary statistics table
+  cat("\n=== Summary Statistics Table ===\n\n")
+
+  summary_stats <- data.frame()
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_type1_type2, assay = "RNA", layer = "data")[marker, ]
+
+    for(tumor_type in c("Brain tumor (Type I)", "Brain tumor (Type II)")) {
+      type_cells <- mouse_tma_type1_type2@meta.data$histological_diagnosis == tumor_type
+      expr_type <- expr[type_cells]
+
+      summary_stats <- rbind(summary_stats, data.frame(
+        Marker = marker,
+        Tumor_Type = gsub("Brain tumor \\(|\\)", "", tumor_type),
+        N_Cells = length(expr_type),
+        Pct_Expressing = sum(expr_type > 0) / length(expr_type) * 100,
+        Mean = mean(expr_type),
+        Median = median(expr_type),
+        SD = sd(expr_type),
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  print(summary_stats)
+}
+```
+
+### % Expressing by Sample (Biological Replicates ± SEM) — Type I vs Type II
+
+```{r type1-type2-pct-by-sample, fig.width=18, fig.height=12}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data) &&
+   "sample_base" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== Per-Sample % Expressing: Type I vs Type II (Biological Replicates) ===\n\n")
+
+  mouse_tma_t1t2 <- subset(mouse_tma,
+                            histological_diagnosis %in% c("Brain tumor (Type I)",
+                                                          "Brain tumor (Type II)"))
+
+  sample_pct_t1t2 <- data.frame()
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma_t1t2, assay = "RNA", layer = "data")[marker, ]
+    meta <- mouse_tma_t1t2@meta.data
+
+    for(samp in unique(meta$sample_base)) {
+      samp_cells <- meta$sample_base == samp
+      if(sum(samp_cells) < 5) next
+      expr_samp  <- expr[samp_cells]
+      diag_samp  <- unique(meta$histological_diagnosis[samp_cells])[1]
+      tumor_label <- gsub("Brain tumor \\(|\\)", "", diag_samp)
+
+      sample_pct_t1t2 <- rbind(sample_pct_t1t2, data.frame(
+        Marker     = marker,
+        Sample     = samp,
+        Tumor_Type = tumor_label,
+        Pct        = sum(expr_samp > 0) / length(expr_samp) * 100,
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+
+  replicate_stats_t1t2 <- sample_pct_t1t2 %>%
+    group_by(Marker, Tumor_Type) %>%
+    summarise(
+      N_samples = n(),
+      Mean_Pct  = mean(Pct),
+      SEM_Pct   = sd(Pct) / sqrt(n()),
+      .groups   = "drop"
+    )
+
+  cat("Samples per group:\n")
+  print(replicate_stats_t1t2 %>% select(Marker, Tumor_Type, N_samples) %>% distinct())
+
+  p_rep_t1t2 <- ggplot(replicate_stats_t1t2,
+                       aes(x = Tumor_Type, y = Mean_Pct, fill = Tumor_Type)) +
+    geom_bar(stat = "identity", position = "dodge", width = 0.7) +
+    geom_errorbar(aes(ymin = pmax(Mean_Pct - SEM_Pct, 0),
+                      ymax = Mean_Pct + SEM_Pct),
+                  width = 0.25, linewidth = 0.7, colour = "black") +
+    geom_jitter(data = sample_pct_t1t2,
+                aes(x = Tumor_Type, y = Pct, fill = Tumor_Type),
+                shape = 21, size = 2, width = 0.15, alpha = 0.7,
+                colour = "black") +
+    geom_text(aes(label = sprintf("n=%d", N_samples), y = 0),
+              vjust = 1.5, size = 3, colour = "grey30") +
+    facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+    scale_fill_manual(values = c("Type I" = "#2E86AB", "Type II" = "#A23B72")) +
+    theme_minimal() +
+    theme(
+      axis.text.x  = element_text(size = 11, face = "bold"),
+      axis.title   = element_text(size = 12, face = "bold"),
+      strip.text   = element_text(size = 12, face = "bold"),
+      legend.position = "top",
+      panel.grid.major.x = element_blank()
+    ) +
+    labs(
+      title    = "Direct Comparison: Per-Sample % Expressing (Type I vs Type II)",
+      subtitle = "Each dot = one biological sample; bars show mean ± SEM across samples",
+      x        = "Tumor Type",
+      y        = "% Cells Expressing (per sample)",
+      fill     = "Tumor Type"
+    )
+
+  print(p_rep_t1t2)
+}
+```
+
+<!--
+## Marker Expression Across Tumor Subclusters
+
+This section analyzes marker expression across the specific **tumor subclusters** identified by cell typing, providing insight into how these markers vary across different tumor cell states.
+
+```{r marker-by-tumor-subclusters, fig.width=20, fig.height=16}
+if(length(available_fig3) >= 3) {
+  cat("\n=== Analyzing Markers Across Tumor Subclusters ===\n\n")
+
+  # Define tumor subcluster identities
+  tumor_subclusters <- c(
+    "Cycling OPC-like tumor (Proneural)",
+    "Unknown",
+    "Unknown",
+    "tumor (OPC-mesenchymal transition)",
+    "Unknown",
+    "Cycling mesenchymal tumor"
+  )
+
+  # Check which column contains cell type annotations
+  celltype_col <- NULL
+  if("insitutype_final" %in% colnames(mouse_tma@meta.data)) {
+    celltype_col <- "insitutype_final"
+  } else if("insitutype" %in% colnames(mouse_tma@meta.data)) {
+    celltype_col <- "insitutype"
+  } else if("cell_type" %in% colnames(mouse_tma@meta.data)) {
+    celltype_col <- "cell_type"
+  } else if("seurat_clusters" %in% colnames(mouse_tma@meta.data)) {
+    celltype_col <- "seurat_clusters"
+    cat("Warning: Using Seurat clusters instead of cell type annotations\n")
+  }
+
+  if(!is.null(celltype_col)) {
+    # Check which tumor subclusters are present
+    available_subclusters <- tumor_subclusters[tumor_subclusters %in% mouse_tma@meta.data[[celltype_col]]]
+
+    cat(sprintf("Cell type column: %s\n", celltype_col))
+    cat(sprintf("Available tumor subclusters (%d):\n", length(available_subclusters)))
+    for(sc in available_subclusters) {
+      n_cells <- sum(mouse_tma@meta.data[[celltype_col]] == sc, na.rm = TRUE)
+      cat(sprintf("  - %s: %s cells\n", sc, format(n_cells, big.mark = ",")))
+    }
+
+    if(length(available_subclusters) > 0) {
+      # Subset to tumor subclusters only
+      mouse_tma_tumor_subclusters <- subset(mouse_tma,
+                                            subset = get(celltype_col) %in% available_subclusters)
+
+      cat(sprintf("\nTotal tumor subcluster cells: %s\n\n",
+                  format(ncol(mouse_tma_tumor_subclusters), big.mark = ",")))
+
+      # 1. Violin plots by tumor subcluster
+      cat("=== Creating Violin Plots by Tumor Subcluster ===\n")
+
+      # Set Idents to the cell type column
+      Idents(mouse_tma_tumor_subclusters) <- celltype_col
+
+      p_violin_subclusters_list <- VlnPlot(mouse_tma_tumor_subclusters,
+                                           features = available_fig3,
+                                           pt.size = 0,
+                                           combine = FALSE)
+      p_violin_subclusters_list <- lapply(p_violin_subclusters_list, function(p) {
+        p + theme_minimal() +
+          theme(
+            axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+            axis.title.x = element_blank(),
+            axis.title.y = element_text(size = 13, face = "bold"),
+            plot.title = element_text(size = 14, face = "bold"),
+            legend.position = "none"
+          )
+      })
+      p_violin_subclusters <- wrap_plots(p_violin_subclusters_list, ncol = 3)
+
+      print(p_violin_subclusters)
+
+      # 2. Grouped bar plots - % expressing cells
+      cat("\n=== Creating Bar Plots (% Expressing by Subcluster) ===\n")
+
+      pct_subcluster_data <- data.frame()
+      for(marker in available_fig3) {
+        expr <- GetAssayData(mouse_tma_tumor_subclusters, assay = "RNA", layer = "data")[marker, ]
+
+        for(subcluster in available_subclusters) {
+          sc_cells <- mouse_tma_tumor_subclusters@meta.data[[celltype_col]] == subcluster
+          expr_sc <- expr[sc_cells]
+          pct_expressing <- sum(expr_sc > 0) / length(expr_sc) * 100
+
+          # Shorten subcluster names for plotting
+          sc_short <- gsub("Cycling ", "Cyc ", subcluster)
+          sc_short <- gsub("Mesenchymal", "Mes", sc_short)
+          sc_short <- gsub("OPC-like tumor \\(Proneural\\)", "OPC", sc_short)
+          sc_short <- gsub("tumor", "", sc_short)
+          sc_short <- gsub("\\(angiogenic/hypoxic\\)", "(angio/hypox)", sc_short)
+          sc_short <- gsub("\\(OPC-mesenchymal\\)", "(OPC-mes)", sc_short)
+          sc_short <- trimws(sc_short)
+
+          pct_subcluster_data <- rbind(pct_subcluster_data, data.frame(
+            Marker = marker,
+            Subcluster = sc_short,
+            Subcluster_Full = subcluster,
+            Pct_Expressing = pct_expressing,
+            stringsAsFactors = FALSE
+          ))
+        }
+      }
+
+      # Add marker classification
+      pct_subcluster_data$Marker_Class <- ifelse(
+        pct_subcluster_data$Marker %in% c("Egfr", "Sox9", "Olig2", "Gfap"),
+        "Type 1 Marker", "Type 2 Marker")
+
+      p_pct_subcluster <- ggplot(pct_subcluster_data,
+                                 aes(x = Subcluster, y = Pct_Expressing, fill = Marker_Class)) +
+        geom_bar(stat = "identity", position = "dodge", width = 0.8) +
+        geom_text(aes(label = sprintf("%.1f", Pct_Expressing)),
+                  angle = 90, hjust = -0.2, size = 3) +
+        facet_wrap(~ Marker, scales = "free_y", ncol = 3) +
+        scale_fill_manual(values = c("Type 1 Marker" = "#E41A1C",
+                                     "Type 2 Marker" = "#377EB8")) +
+        theme_minimal() +
+        theme(
+          axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+          axis.title = element_text(size = 12, face = "bold"),
+          strip.text = element_text(size = 11, face = "bold"),
+          legend.position = "top",
+          panel.grid.major.x = element_blank()
+        ) +
+        labs(
+          title = "Figure 3 Markers: % Expressing Cells Across Tumor Subclusters",
+          x = "Tumor Subcluster",
+          y = "% Cells Expressing",
+          fill = "Marker Type"
+        ) +
+        coord_cartesian(ylim = c(0, max(pct_subcluster_data$Pct_Expressing) * 1.15))
+
+      print(p_pct_subcluster)
+
+      # 3. Heatmap of mean expression
+      cat("\n=== Creating Heatmap of Mean Expression ===\n")
+
+      mean_expr_matrix <- matrix(0,
+                                 nrow = length(available_fig3),
+                                 ncol = length(available_subclusters))
+      rownames(mean_expr_matrix) <- available_fig3
+      colnames(mean_expr_matrix) <- available_subclusters
+
+      for(marker in available_fig3) {
+        expr <- GetAssayData(mouse_tma_tumor_subclusters, assay = "RNA", layer = "data")[marker, ]
+
+        for(subcluster in available_subclusters) {
+          sc_cells <- mouse_tma_tumor_subclusters@meta.data[[celltype_col]] == subcluster
+          mean_expr_matrix[marker, subcluster] <- mean(expr[sc_cells])
+        }
+      }
+
+      # Shorten column names
+      colnames(mean_expr_matrix) <- gsub("Cycling ", "Cyc ", colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- gsub("Mesenchymal", "Mes", colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- gsub("OPC-like tumor \\(Proneural\\)", "OPC (Proneural)",
+                                         colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- gsub("tumor", "", colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- gsub("\\(angiogenic/hypoxic\\)", "(angio/hypox)",
+                                         colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- gsub("\\(OPC-mesenchymal\\)", "(OPC-mes)",
+                                         colnames(mean_expr_matrix))
+      colnames(mean_expr_matrix) <- trimws(colnames(mean_expr_matrix))
+
+      # Marker annotation
+      marker_annotation <- data.frame(
+        Marker_Type = ifelse(rownames(mean_expr_matrix) %in% c("Egfr", "Sox9", "Olig2", "Gfap"),
+                            "Type 1", "Type 2"),
+        row.names = rownames(mean_expr_matrix)
+      )
+
+      pheatmap(mean_expr_matrix,
+               main = "Figure 3 Markers: Mean Expression Across Tumor Subclusters",
+               cluster_rows = TRUE,
+               cluster_cols = TRUE,
+               scale = "row",
+               color = colorRampPalette(c("blue", "white", "red"))(100),
+               annotation_row = marker_annotation,
+               annotation_colors = list(
+                 Marker_Type = c("Type 1" = "#E41A1C", "Type 2" = "#377EB8")
+               ),
+               fontsize = 10,
+               fontsize_row = 11,
+               fontsize_col = 10,
+               angle_col = 45)
+
+      # 4. Detailed summary statistics by subcluster
+      cat("\n=== Summary Statistics by Tumor Subcluster ===\n\n")
+
+      summary_by_subcluster <- data.frame()
+      for(marker in available_fig3) {
+        expr <- GetAssayData(mouse_tma_tumor_subclusters, assay = "RNA", layer = "data")[marker, ]
+
+        for(subcluster in available_subclusters) {
+          sc_cells <- mouse_tma_tumor_subclusters@meta.data[[celltype_col]] == subcluster
+          expr_sc <- expr[sc_cells]
+
+          summary_by_subcluster <- rbind(summary_by_subcluster, data.frame(
+            Marker = marker,
+            Subcluster = subcluster,
+            N_Cells = length(expr_sc),
+            Pct_Expressing = sum(expr_sc > 0) / length(expr_sc) * 100,
+            Mean = mean(expr_sc),
+            Median = median(expr_sc),
+            SD = sd(expr_sc),
+            stringsAsFactors = FALSE
+          ))
+        }
+      }
+
+      print(summary_by_subcluster)
+
+      # 5. DotPlot for compact visualization
+      cat("\n=== Creating DotPlot ===\n")
+
+      p_dotplot <- DotPlot(mouse_tma_tumor_subclusters,
+                           features = available_fig3,
+                           dot.scale = 24,
+                           group.by = celltype_col) +
+        coord_flip() +
+        theme_minimal() +
+        theme(
+          axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+          axis.text.y = element_text(size = 11, face = "bold"),
+          axis.title = element_text(size = 12, face = "bold"),
+          legend.position = "right"
+        ) +
+        labs(
+          title = "Figure 3 Markers: Expression Across Tumor Subclusters",
+          subtitle = "Dot size = % expressing, Color = average expression",
+          x = "Marker",
+          y = "Tumor Subcluster"
+        )
+
+      print(p_dotplot)
+
+      # 6. Create a comprehensive comparison table
+      cat("\n=== Creating Marker Expression Comparison Table ===\n")
+
+      # Reshape for comparison
+      comparison_wide <- summary_by_subcluster %>%
+        select(Marker, Subcluster, Mean) %>%
+        pivot_wider(names_from = Subcluster, values_from = Mean)
+
+      cat("\nMean Expression Levels:\n")
+      print(comparison_wide)
+
+      # Identify which subclusters show highest expression for each marker
+      cat("\n=== Marker Expression Patterns ===\n\n")
+      for(marker in available_fig3) {
+        marker_data <- summary_by_subcluster[summary_by_subcluster$Marker == marker, ]
+        marker_data <- marker_data[order(marker_data$Mean, decreasing = TRUE), ]
+
+        cat(sprintf("%s (Highest to Lowest):\n", marker))
+        for(i in 1:min(3, nrow(marker_data))) {
+          cat(sprintf("  %d. %s: Mean=%.3f, %%Expr=%.1f%%\n",
+                      i,
+                      marker_data$Subcluster[i],
+                      marker_data$Mean[i],
+                      marker_data$Pct_Expressing[i]))
+        }
+        cat("\n")
+      }
+
+    } else {
+      cat("⚠️  No tumor subclusters found in the dataset\n")
+    }
+
+  } else {
+    cat("⚠️  Cell type annotation column not found\n")
+    cat("Available metadata columns:\n")
+    print(colnames(mouse_tma@meta.data))
+  }
+}
+```
+-->
+<!--
+## Tumor Subcluster Expression by Histological Diagnosis
+
+Linking tumor subclusters with histological diagnosis (Type I vs Type II).
+
+```{r subcluster-by-diagnosis, fig.width=18, fig.height=12}
+if(length(available_fig3) >= 3 && !is.null(celltype_col) &&
+   "histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+
+  cat("\n=== Tumor Subcluster Distribution by Diagnosis ===\n\n")
+
+  # Filter for Type I and Type II only
+  mouse_tma_type1_type2 <- subset(mouse_tma,
+                                   histological_diagnosis %in% c("Brain tumor (Type I)",
+                                                                 "Brain tumor (Type II)"))
+
+  # Cross-tabulation
+  subcluster_diag_table <- table(
+    mouse_tma_type1_type2@meta.data[[celltype_col]],
+    mouse_tma_type1_type2@meta.data$histological_diagnosis
+  )
+
+  cat("Tumor Subcluster Distribution:\n")
+  print(subcluster_diag_table)
+
+  # Calculate percentages
+  cat("\n\nPercentage Distribution:\n")
+  print(round(prop.table(subcluster_diag_table, margin = 2) * 100, 2))
+
+  # Stacked bar plot
+  subcluster_diag_df <- as.data.frame(subcluster_diag_table)
+  colnames(subcluster_diag_df) <- c("Subcluster", "Diagnosis", "Count")
+
+  # Remove rows with 0 counts
+  subcluster_diag_df <- subcluster_diag_df[subcluster_diag_df$Count > 0, ]
+
+  if(nrow(subcluster_diag_df) > 0) {
+    # Shorten labels
+    subcluster_diag_df$Subcluster <- gsub("Cycling ", "Cyc ", subcluster_diag_df$Subcluster)
+    subcluster_diag_df$Subcluster <- gsub("Mesenchymal", "Mes", subcluster_diag_df$Subcluster)
+    subcluster_diag_df$Diagnosis <- gsub("Brain tumor \\(|\\)", "", subcluster_diag_df$Diagnosis)
+
+    p_subcluster_diag <- ggplot(subcluster_diag_df,
+                                aes(x = Diagnosis, y = Count, fill = Subcluster)) +
+      geom_bar(stat = "identity", position = "fill") +
+      scale_y_continuous(labels = scales::percent) +
+      theme_minimal() +
+      theme(
+        axis.text.x = element_text(size = 12, face = "bold"),
+        axis.title = element_text(size = 12, face = "bold"),
+        legend.text = element_text(size = 9),
+        legend.title = element_text(size = 11, face = "bold")
+      ) +
+      labs(
+        title = "Tumor Subcluster Composition by Histological Diagnosis",
+        subtitle = "Proportional distribution of subclusters in Type I vs Type II tumors",
+        x = "Tumor Type",
+        y = "Proportion",
+        fill = "Tumor Subcluster"
+      )
+
+    print(p_subcluster_diag)
+  }
+}
+```
+-->
+## Statistical Comparison: Type I vs Type II
+
+```{r figure3-statistics, fig.width=16, fig.height=10}
+if(length(available_fig3) >= 3 && "histological_diagnosis" %in% colnames(mouse_tma@meta.data)) {
+  cat("\n=== Statistical Tests: Type I vs Type II Markers ===\n\n")
+
+  # Filter for Type I and Type II only (exclude mixed and GFAP-cre samples)
+  type1_samples <- mouse_tma@meta.data$histological_diagnosis == "Brain tumor (Type I)"
+  type2_samples <- mouse_tma@meta.data$histological_diagnosis == "Brain tumor (Type II)"
+
+  stat_results <- data.frame()
+
+  for(marker in available_fig3) {
+    expr <- GetAssayData(mouse_tma, assay = "RNA", layer = "data")[marker, ]
+
+    type1_expr <- expr[type1_samples]
+    type2_expr <- expr[type2_samples]
+
+    if(length(type1_expr) > 0 && length(type2_expr) > 0) {
+      # Wilcoxon test
+      test_result <- wilcox.test(type1_expr, type2_expr)
+
+      type1_mean <- mean(type1_expr)
+      type2_mean <- mean(type2_expr)
+      fold_change <- type1_mean / (type2_mean + 1e-10)
+
+      stat_results <- rbind(stat_results, data.frame(
+        Marker = marker,
+        Type1_Mean = type1_mean,
+        Type2_Mean = type2_mean,
+        Fold_Change = fold_change,
+        P_value = test_result$p.value,
+        Significant = ifelse(test_result$p.value < 0.05, "***",
+                           ifelse(test_result$p.value < 0.1, "*", "ns")),
+        stringsAsFactors = FALSE
+      ))
+
+      cat(sprintf("%s: Type1 mean=%.3f, Type2 mean=%.3f, FC=%.2f, p=%.4f %s\n",
+                  marker, type1_mean, type2_mean, fold_change,
+                  test_result$p.value,
+                  ifelse(test_result$p.value < 0.05, "***", "ns")))
+    }
+  }
+
+  cat("\n=== Statistical Summary Table ===\n")
+  print(stat_results)
+
+  # Visualization of fold changes
+  stat_results$Marker_Class <- ifelse(
+    stat_results$Marker %in% c("Egfr", "Sox9", "Olig2", "Gfap"),
+    "Type 1 Marker", "Type 2 Marker")
+
+  p_fc <- ggplot(stat_results, aes(x = reorder(Marker, Fold_Change),
+                                    y = log2(Fold_Change),
+                                    fill = Marker_Class)) +
+    geom_bar(stat = "identity") +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_text(aes(label = Significant), vjust = -0.5, size = 5) +
+    scale_fill_manual(values = c("Type 1 Marker" = "#E41A1C",
+                                 "Type 2 Marker" = "#377EB8")) +
+    theme_minimal() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 12, face = "bold"),
+      axis.title = element_text(size = 12, face = "bold"),
+      legend.position = "top"
+    ) +
+    labs(
+      title = "Figure 3 Markers: Type I vs Type II Fold Change",
+      subtitle = "*** p<0.05, * p<0.1, ns = not significant",
+      x = "Marker",
+      y = "Log2(Type I/Type II Expression)",
+      fill = "Marker Classification"
+    )
+
+  print(p_fc)
+}
+```
+
+# Differential Gene Expression: Astrocytes vs Tumor Cells (GFAP Sample)
+
+```{r deg-astro-vs-tumor-gfap-setup}
+gfap_label <- "Brain tumor (Type GFAP-cre-ERT2)"
+
+# Subset to GFAP sample
+gfap_mask <- !is.na(mouse_tma@meta.data$histological_diagnosis) &
+             mouse_tma@meta.data$histological_diagnosis == gfap_label
+
+cat(sprintf("Cells in GFAP sample (%s): %s\n",
+            gfap_label, format(sum(gfap_mask), big.mark = ",")))
+
+if(sum(gfap_mask) == 0) {
+  cat("⚠️  No cells found for GFAP sample. Check histological_diagnosis values:\n")
+  print(table(mouse_tma@meta.data$histological_diagnosis, useNA = "ifany"))
+  stop("GFAP sample not found — cannot proceed with DEG analysis.")
+}
+
+mouse_tma_gfap <- mouse_tma[, gfap_mask]
+
+# Define astrocyte vs tumor groups using Final_Annotation
+astrocyte_annots <- unique(na.omit(mouse_tma_gfap$Final_Annotation))[
+  grepl("astrocyte|astro", unique(na.omit(mouse_tma_gfap$Final_Annotation)),
+        ignore.case = TRUE)]
+
+tumor_annots <- unique(na.omit(mouse_tma_gfap$Final_Annotation))[
+  grepl("glioma|tumor|OPC-like|Mesenchymal|Hybrid",
+        unique(na.omit(mouse_tma_gfap$Final_Annotation)),
+        ignore.case = TRUE) &
+  !grepl("astrocyte|astro",
+         unique(na.omit(mouse_tma_gfap$Final_Annotation)),
+         ignore.case = TRUE)]
+
+cat("\nAstrocyte cell types:\n")
+for(a in astrocyte_annots) cat(sprintf("  - %s\n", a))
+cat("\nTumor cell types:\n")
+for(t in tumor_annots) cat(sprintf("  - %s\n", t))
+
+# Assign DEG group label
+mouse_tma_gfap$DEG_Group <- case_when(
+  mouse_tma_gfap$Final_Annotation %in% astrocyte_annots ~ "Astrocytes",
+  mouse_tma_gfap$Final_Annotation %in% tumor_annots     ~ "Tumor",
+  TRUE ~ NA_character_
+)
+
+n_astro  <- sum(mouse_tma_gfap$DEG_Group == "Astrocytes", na.rm = TRUE)
+n_tumor  <- sum(mouse_tma_gfap$DEG_Group == "Tumor",      na.rm = TRUE)
+
+cat(sprintf("\nCells assigned:\n  Astrocytes : %d\n  Tumor      : %d\n  Unassigned : %d\n",
+            n_astro, n_tumor,
+            sum(is.na(mouse_tma_gfap$DEG_Group))))
+```
+
+```{r deg-astro-vs-tumor-gfap-run}
+if(n_astro < 3 || n_tumor < 3) {
+  cat("⚠️  Insufficient cells for DEG analysis (≥ 3 required per group).\n")
+} else {
+  DefaultAssay(mouse_tma_gfap) <- "RNA"
+  Idents(mouse_tma_gfap) <- mouse_tma_gfap$DEG_Group
+
+  cat("Running FindMarkers (Wilcoxon, Astrocytes vs Tumor) …\n")
+  deg_gfap <- FindMarkers(
+    mouse_tma_gfap,
+    ident.1        = "Astrocytes",
+    ident.2        = "Tumor",
+    test.use       = "wilcox",
+    min.pct        = 0.01,
+    logfc.threshold = 0,
+    assay          = "RNA"
+  )
+
+  deg_gfap$gene      <- rownames(deg_gfap)
+  deg_gfap$direction <- ifelse(deg_gfap$avg_log2FC > 0,
+                               "Up in Astrocytes", "Up in Tumor")
+
+  n_sig    <- sum(deg_gfap$p_val_adj < 0.05, na.rm = TRUE)
+  n_up_ast <- sum(deg_gfap$p_val_adj < 0.05 & deg_gfap$avg_log2FC > 0, na.rm = TRUE)
+  n_up_tum <- sum(deg_gfap$p_val_adj < 0.05 & deg_gfap$avg_log2FC < 0, na.rm = TRUE)
+
+  cat(sprintf("\nDEG results (padj < 0.05, |log2FC| > 0.25):\n"))
+  cat(sprintf("  Total significant : %d\n", n_sig))
+  cat(sprintf("  Up in Astrocytes  : %d\n", n_up_ast))
+  cat(sprintf("  Up in Tumor       : %d\n", n_up_tum))
+}
+```
+
+## Volcano Plot
+
+```{r deg-astro-vs-tumor-gfap-volcano, fig.width=12, fig.height=9}
+if(exists("deg_gfap") && nrow(deg_gfap) > 0) {
+  library(ggrepel)
+
+  deg_gfap$sig <- deg_gfap$p_val_adj < 0.05 & abs(deg_gfap$avg_log2FC) > 0.25
+  y_raw        <- -log10(deg_gfap$p_val_adj + 1e-300)
+  y_max_raw    <- max(y_raw, na.rm = TRUE)
+
+  make_volcano_gfap <- function(y_cap) {
+    df         <- deg_gfap
+    cap_label  <- if (is.infinite(y_cap)) "uncapped" else paste0("capped at ", y_cap)
+    y_lim      <- if (is.infinite(y_cap)) y_max_raw * 1.05 else y_cap * 1.05
+    df$y_plot  <- pmin(y_raw, y_cap)
+    df$capped  <- y_raw > y_cap & !is.infinite(y_cap)
+
+    top_label <- df %>%
+      filter(sig) %>%
+      arrange(p_val_adj) %>%
+      slice_head(n = 15) %>%
+      mutate(y_plot = pmin(-log10(p_val_adj + 1e-300), y_cap))
+
+    ggplot(df, aes(x = avg_log2FC, y = y_plot,
+                   colour = case_when(
+                     sig & avg_log2FC > 0 ~ "Up in Astrocytes",
+                     sig & avg_log2FC < 0 ~ "Up in Tumor",
+                     TRUE                 ~ "Not significant"),
+                   shape = capped)) +
+      geom_point(size = 1.5, alpha = 0.7) +
+      scale_shape_manual(values = c("FALSE" = 16, "TRUE" = 17),
+                         labels = c("FALSE" = "normal", "TRUE" = cap_label),
+                         name = NULL) +
+      geom_text_repel(data = top_label,
+                      aes(x = avg_log2FC, y = y_plot, label = gene),
+                      inherit.aes = FALSE, size = 3.5,
+                      max.overlaps = 20, box.padding = 0.4, show.legend = FALSE) +
+      geom_vline(xintercept = c(-0.25, 0.25),
+                 linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+      geom_hline(yintercept = -log10(0.05),
+                 linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+      scale_colour_manual(values = c("Up in Astrocytes" = "#4472C4",
+                                     "Up in Tumor"      = "#E41A1C",
+                                     "Not significant"  = "grey70")) +
+      scale_y_continuous(limits = c(0, y_lim), expand = c(0, 0)) +
+      theme_minimal() +
+      theme(legend.position  = "top",
+            legend.title     = element_blank(),
+            plot.title       = element_text(size = 15, face = "bold", hjust = 0.5),
+            plot.subtitle    = element_text(size = 11, hjust = 0.5),
+            axis.title       = element_text(size = 12, face = "bold"),
+            axis.text        = element_text(size = 11)) +
+      labs(title    = sprintf("DEG: Astrocytes vs Tumor Cells (GFAP)  [y %s]", cap_label),
+           subtitle = sprintf("Wilcoxon  |  %d up in Astrocytes, %d up in Tumor  (padj < 0.05 & |log2FC| > 0.25)",
+                              n_up_ast, n_up_tum),
+           x = "Average log2 Fold Change (Astrocytes / Tumor)",
+           y = expression(-log[10](p[adj])))
+  }
+
+  cat(sprintf("y-axis range (uncapped): 0 – %.1f\n", y_max_raw))
+  for (cap in c(2, 3, 5, 8, 10, 15)) {
+    print(make_volcano_gfap(cap))
+  }
+}
+```
+
+## Top Significant DEGs
+
+```{r deg-astro-vs-tumor-gfap-table, results='asis'}
+if(exists("deg_gfap") && sum(deg_gfap$p_val_adj < 0.05, na.rm = TRUE) > 0) {
+  library(kableExtra)
+
+  top_degs <- deg_gfap %>%
+    filter(p_val_adj < 0.05) %>%
+    arrange(p_val_adj) %>%
+    slice_head(n = 30) %>%
+    mutate(
+      avg_log2FC  = round(avg_log2FC, 3),
+      pct.1       = round(pct.1, 3),
+      pct.2       = round(pct.2, 3),
+      p_val_adj   = formatC(p_val_adj, format = "e", digits = 2)
+    ) %>%
+    select(gene, avg_log2FC, pct.1, pct.2, p_val_adj, direction)
+
+  kable(top_degs,
+        format    = "html",
+        col.names = c("Gene", "avg log2FC", "pct Astrocytes",
+                      "pct Tumor", "padj", "Direction"),
+        caption   = "Top 30 significant DEGs — Astrocytes vs Tumor (GFAP sample)") |>
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                  full_width = TRUE, font_size = 12) |>
+    row_spec(which(top_degs$direction == "Up in Astrocytes"),
+             color = "#2166AC") |>
+    row_spec(which(top_degs$direction == "Up in Tumor"),
+             color = "#B2182B")
+}
+```
+
+## Dot Plot of Top DEGs
+
+```{r deg-astro-vs-tumor-gfap-dotplot, fig.width=14, fig.height=8}
+if(exists("deg_gfap") && sum(deg_gfap$sig, na.rm = TRUE) > 0) {
+  # Top 15 up in each direction
+  top_ast <- deg_gfap %>%
+    filter(sig, avg_log2FC > 0) %>%
+    arrange(desc(avg_log2FC)) %>%
+    slice_head(n = 15) %>%
+    pull(gene)
+
+  top_tum <- deg_gfap %>%
+    filter(sig, avg_log2FC < 0) %>%
+    arrange(avg_log2FC) %>%
+    slice_head(n = 15) %>%
+    pull(gene)
+
+  genes_to_plot <- unique(c(top_ast, top_tum))
+
+  if(length(genes_to_plot) > 0) {
+    DefaultAssay(mouse_tma_gfap) <- "RNA"
+    Idents(mouse_tma_gfap) <- mouse_tma_gfap$DEG_Group
+
+    # Keep only assigned cells
+    cells_assigned <- colnames(mouse_tma_gfap)[!is.na(mouse_tma_gfap$DEG_Group)]
+    mouse_tma_deg  <- mouse_tma_gfap[, cells_assigned]
+    Idents(mouse_tma_deg) <- mouse_tma_deg$DEG_Group
+
+    p_dot <- DotPlot(mouse_tma_deg,
+                     features = genes_to_plot,
+                     cols     = c("lightgrey", "firebrick3"),
+                     dot.scale = 8) +
+      RotatedAxis() +
+      theme(axis.text.x = element_text(size = 9),
+            axis.text.y = element_text(size = 11, face = "bold"),
+            plot.title  = element_text(size = 13, face = "bold", hjust = 0.5)) +
+      labs(title = "Top DEGs: Astrocytes vs Tumor (GFAP Sample)",
+           x = "Gene", y = "Cell Group")
+
+    print(p_dot)
+  }
+}
+```
+
+# Differential Gene Expression: Glioma-associated glial Cells vs Type I/II Tumor Cells (Non-GFAP Samples: ASCL Samples)
+
+```{r deg-clust10-vs-tumor-setup}
+# Non-GFAP tumor diagnoses
+non_gfap_diag <- c("Brain tumor (Type I)", "Brain tumor (Type II)",
+                   "Brain tumor (Type I and II)")
+
+# Subset to non-GFAP tumor samples
+non_gfap_mask <- !is.na(mouse_tma@meta.data$histological_diagnosis) &
+                 mouse_tma@meta.data$histological_diagnosis %in% non_gfap_diag
+
+mouse_tma_nongfap <- mouse_tma[, non_gfap_mask]
+
+cat(sprintf("Non-GFAP tumor cells: %s\n", format(ncol(mouse_tma_nongfap), big.mark = ",")))
+cat("Diagnosis breakdown:\n")
+print(table(mouse_tma_nongfap@meta.data$histological_diagnosis))
+
+# Cluster 11 annotation (1-based seurat_clusters)
+clust11_annot <- final_annotation[as.character(11)]   # look up Final_Name for cluster 11
+cat(sprintf("\nCluster 11 annotation: %s\n", clust11_annot))
+
+# Assign DEG groups using cell cluster name (not cluster number)
+mouse_tma_nongfap$DEG_Group2 <- unname(case_when(
+  mouse_tma_nongfap$Final_Annotation == clust11_annot ~ clust11_annot,
+  mouse_tma_nongfap@meta.data$histological_diagnosis %in%
+    c("Brain tumor (Type I)", "Brain tumor (Type II)") ~ "TypeI_II_Tumor",
+  TRUE ~ NA_character_
+))
+
+n_clust11 <- sum(mouse_tma_nongfap$DEG_Group2 == clust11_annot, na.rm = TRUE)
+n_typeii  <- sum(mouse_tma_nongfap$DEG_Group2 == "TypeI_II_Tumor", na.rm = TRUE)
+
+cat(sprintf("\nCells assigned:\n  %s: %d\n  Type I/II Tumor: %d\n  Unassigned     : %d\n",
+            clust11_annot, n_clust11, n_typeii,
+            sum(is.na(mouse_tma_nongfap$DEG_Group2))))
+```
+
+```{r deg-clust10-vs-tumor-run}
+if(n_clust11 < 3 || n_typeii < 3) {
+  cat("⚠️  Insufficient cells for DEG analysis (≥ 3 required per group).\n")
+} else {
+  DefaultAssay(mouse_tma_nongfap) <- "RNA"
+  Idents(mouse_tma_nongfap) <- mouse_tma_nongfap$DEG_Group2
+
+  cat(sprintf("Running FindMarkers (Wilcoxon, %s vs Type I/II Tumor) …\n", clust11_annot))
+  deg_c10 <- FindMarkers(
+    mouse_tma_nongfap,
+    ident.1         = clust11_annot,
+    ident.2         = "TypeI_II_Tumor",
+    test.use        = "wilcox",
+    min.pct         = 0.01,
+    logfc.threshold = 0,
+    assay           = "RNA"
+  )
+
+  deg_c10$gene      <- rownames(deg_c10)
+  deg_c10$direction <- ifelse(deg_c10$avg_log2FC > 0,
+                              paste0("Up in ", clust11_annot), "Up in Type I/II Tumor")
+  deg_c10$sig       <- deg_c10$p_val_adj < 0.05 & abs(deg_c10$avg_log2FC) > 0.25
+
+  n_sig_c10    <- sum(deg_c10$p_val_adj < 0.05, na.rm = TRUE)
+  n_up_clust11 <- sum(deg_c10$p_val_adj < 0.05 & deg_c10$avg_log2FC > 0, na.rm = TRUE)
+  n_up_tumor   <- sum(deg_c10$p_val_adj < 0.05 & deg_c10$avg_log2FC < 0, na.rm = TRUE)
+
+  cat(sprintf("\nDEG results (padj < 0.05, |log2FC| > 0.25):\n"))
+  cat(sprintf("  Total significant    : %d\n", n_sig_c10))
+  cat(sprintf("  Up in %s: %d\n", clust11_annot, n_up_clust11))
+  cat(sprintf("  Up in Type I/II Tumor: %d\n", n_up_tumor))
+}
+```
+
+## Volcano Plot
+
+```{r deg-clust10-vs-tumor-volcano, fig.width=12, fig.height=9}
+if(exists("deg_c10") && nrow(deg_c10) > 0) {
+  library(ggrepel)
+
+  y_raw_c10     <- -log10(deg_c10$p_val_adj + 1e-300)
+  y_max_raw_c10 <- max(y_raw_c10, na.rm = TRUE)
+  up_in_clust11_label <- paste0("Up in ", clust11_annot)
+
+  make_volcano_c10 <- function(y_cap) {
+    df        <- deg_c10
+    cap_label <- if (is.infinite(y_cap)) "uncapped" else paste0("capped at ", y_cap)
+    y_lim     <- if (is.infinite(y_cap)) y_max_raw_c10 * 1.05 else y_cap * 1.05
+    df$y_plot <- pmin(y_raw_c10, y_cap)
+    df$capped <- y_raw_c10 > y_cap & !is.infinite(y_cap)
+
+    top_label_c10 <- df %>%
+      filter(sig) %>%
+      arrange(p_val_adj) %>%
+      slice_head(n = 15) %>%
+      mutate(y_plot = pmin(-log10(p_val_adj + 1e-300), y_cap))
+
+    ggplot(df, aes(x = avg_log2FC, y = y_plot,
+                   colour = case_when(
+                     sig & avg_log2FC > 0 ~ up_in_clust11_label,
+                     sig & avg_log2FC < 0 ~ "Up in Type I/II Tumor",
+                     TRUE                 ~ "Not significant"),
+                   shape = capped)) +
+      geom_point(size = 1.5, alpha = 0.7) +
+      scale_shape_manual(values = c("FALSE" = 16, "TRUE" = 17),
+                         labels = c("FALSE" = "normal", "TRUE" = cap_label),
+                         name = NULL) +
+      geom_text_repel(data = top_label_c10,
+                      aes(x = avg_log2FC, y = y_plot, label = gene),
+                      inherit.aes = FALSE, size = 3.5,
+                      max.overlaps = 20, box.padding = 0.4, show.legend = FALSE) +
+      geom_vline(xintercept = c(-0.25, 0.25),
+                 linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+      geom_hline(yintercept = -log10(0.05),
+                 linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+      scale_colour_manual(values = setNames(
+                            c("#4472C4", "#E41A1C", "grey70"),
+                            c(up_in_clust11_label, "Up in Type I/II Tumor", "Not significant")
+                          )) +
+      scale_y_continuous(limits = c(0, y_lim), expand = c(0, 0)) +
+      theme_minimal() +
+      theme(legend.position  = "top",
+            legend.title     = element_blank(),
+            plot.title       = element_text(size = 15, face = "bold", hjust = 0.5),
+            plot.subtitle    = element_text(size = 11, hjust = 0.5),
+            axis.title       = element_text(size = 12, face = "bold"),
+            axis.text        = element_text(size = 11)) +
+      labs(title    = sprintf("DEG: %s vs Type I/II Tumor  [y %s]", clust11_annot, cap_label),
+           subtitle = sprintf("Non-GFAP (ASCL)  |  Wilcoxon  |  %d up in %s, %d up in Tumor  (padj < 0.05 & |log2FC| > 0.25)",
+                              n_up_clust11, clust11_annot, n_up_tumor),
+           x = sprintf("Average log2 Fold Change (%s / Type I/II Tumor)", clust11_annot),
+           y = expression(-log[10](p[adj])))
+  }
+
+  cat(sprintf("y-axis range (uncapped): 0 – %.1f\n", y_max_raw_c10))
+  for (cap in c(2, 3, 5, 8, 10, 15)) {
+    print(make_volcano_c10(cap))
+  }
+}
+```
+
+## Top Significant DEGs
+
+```{r deg-clust10-vs-tumor-table, results='asis'}
+if(exists("deg_c10") && sum(deg_c10$p_val_adj < 0.05, na.rm = TRUE) > 0) {
+  library(kableExtra)
+
+  top_degs_c10 <- deg_c10 %>%
+    filter(p_val_adj < 0.05) %>%
+    arrange(p_val_adj) %>%
+    slice_head(n = 30) %>%
+    mutate(
+      avg_log2FC = round(avg_log2FC, 3),
+      pct.1      = round(pct.1, 3),
+      pct.2      = round(pct.2, 3),
+      p_val_adj  = formatC(p_val_adj, format = "e", digits = 2)
+    ) %>%
+    select(gene, avg_log2FC, pct.1, pct.2, p_val_adj, direction)
+
+  kable(top_degs_c10,
+        format    = "html",
+        col.names = c("Gene", "avg log2FC", paste0("pct ", clust11_annot),
+                      "pct Type I/II Tumor", "padj", "Direction"),
+        caption   = sprintf("Top 30 significant DEGs — %s vs Type I/II Tumor (non-GFAP samples: ASCL samples)",
+                            clust11_annot)) |>
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+                  full_width = TRUE, font_size = 12) |>
+    row_spec(which(top_degs_c10$direction == paste0("Up in ", clust11_annot)),
+             color = "#2166AC") |>
+    row_spec(which(top_degs_c10$direction == "Up in Type I/II Tumor"),
+             color = "#B2182B")
+}
+```
+
+## Dot Plot of Top DEGs
+
+```{r deg-clust10-vs-tumor-dotplot, fig.width=14, fig.height=8}
+if(exists("deg_c10") && sum(deg_c10$sig, na.rm = TRUE) > 0) {
+  top_c10  <- deg_c10 %>% filter(sig, avg_log2FC > 0) %>%
+    arrange(desc(avg_log2FC)) %>% slice_head(n = 15) %>% pull(gene)
+  top_tum2 <- deg_c10 %>% filter(sig, avg_log2FC < 0) %>%
+    arrange(avg_log2FC)        %>% slice_head(n = 15) %>% pull(gene)
+
+  genes_c10 <- unique(c(top_c10, top_tum2))
+
+  if(length(genes_c10) > 0) {
+    DefaultAssay(mouse_tma_nongfap) <- "RNA"
+    cells_deg2 <- colnames(mouse_tma_nongfap)[!is.na(mouse_tma_nongfap$DEG_Group2)]
+    mouse_tma_deg2 <- mouse_tma_nongfap[, cells_deg2]
+    Idents(mouse_tma_deg2) <- mouse_tma_deg2$DEG_Group2
+
+    p_dot_c10 <- DotPlot(mouse_tma_deg2,
+                         features  = genes_c10,
+                         cols      = c("lightgrey", "firebrick3"),
+                         dot.scale = 8) +
+      RotatedAxis() +
+      theme(axis.text.x = element_text(size = 9),
+            axis.text.y = element_text(size = 11, face = "bold"),
+            plot.title  = element_text(size = 13, face = "bold", hjust = 0.5)) +
+      labs(title = sprintf("Top DEGs: %s vs Type I/II Tumor (Non-GFAP: ASCL Samples)", clust11_annot),
+           x = "Gene", y = "Cell Group")
+
+    print(p_dot_c10)
+  }
+}
+```
+
+<!-- # Summary -->
+
+<!-- ```{r summary} -->
+<!-- cat("\n=== ANALYSIS SUMMARY ===\n") -->
+<!-- cat("Analysis type:", analysis_type, "\n") -->
+<!-- cat("Samples analyzed:", paste(samples_to_analyze, collapse = ", "), "\n") -->
+<!-- cat("Total cells:", format(ncol(mouse_tma_subset), big.mark = ","), "\n") -->
+<!-- cat("Markers examined: Egfr, Sox9 (Type 1), Erbb3 (Type 2)\n") -->
+<!-- cat("Note: Sox10 not available in dataset\n") -->
+
+<!-- if(exists("score_df")) { -->
+<!--   cat("\nType 1 vs Type 2 Dominance:\n") -->
+<!--   for(i in 1:nrow(score_df)) { -->
+<!--     cat(sprintf("  %s: %s (difference = %.3f)\n", -->
+<!--                 score_df$Sample[i], -->
+<!--                 score_df$Dominant[i], -->
+<!--                 score_df$Difference[i])) -->
+<!--   } -->
+<!-- } -->
+
+<!-- cat("\n✓ Type 1 and Type 2 marker analysis completed successfully\n") -->
+<!-- ``` -->
+
