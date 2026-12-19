@@ -64,13 +64,11 @@ install.packages(c("tidyverse", "patchwork", "ggrepel", "viridis",
 
 ---
 
-## Data Availability
+## Input Data
 
 | Dataset | Source | Usage |
 |---------|--------|-------|
 | Mouse CosMx SMI (59,099 cells, 16 brain sections) | Institutional (contact H. Sabaawy) | Scripts 01–04 |
-
-**Note**: Mouse CosMx Seurat objects cannot be shared publicly due to data use agreements. Processed aggregate expression matrices for the 22 annotated clusters are available upon reasonable request to the corresponding author (Hatim.Sabaawy@cuanschutz.edu).
 
 ---
 
