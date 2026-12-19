@@ -87,9 +87,3 @@ If you use this code, please cite:
 
 > Vaddi P, Zhuang Y, Liu L, et al. Tumor Associated Neutrophils Extend NETs To Spatially Drive Necroptosis In Glioblastoma. *Neuro-Oncology* (manuscript under revision)
 
----
-
-## Contact
-
-- Computational methods: Yonghua Zhuang — Yonghua.Zhuang@CUAnschutz.edu
-- Scientific questions: Hatim Sabaawy — Hatim.Sabaawy@cuanschutz.edu
